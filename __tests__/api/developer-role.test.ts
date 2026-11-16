@@ -16,6 +16,10 @@ import {
   ConfiguredDeveloperError,
   isConfiguredDeveloperEmail,
   getDeveloperEmails,
+  getUserProfileData,
+  getAllUsers,
+  getUserByEmail,
+  getUserById,
 } from "@/lib/db";
 import { isAdminRole, isVerifiedOrHigher, roleBadgeClass, ASSIGNABLE_ROLES } from "@/lib/utils";
 import { POST as createEquipmentRoute } from "@/app/api/equipment/route";
@@ -136,6 +140,20 @@ describe("developer role parity with admin", () => {
       { params: Promise.resolve({ id: String(viewer.id) }) }
     );
     expect(assignDevAttempt.status).toBe(400);
+
+    // 4. In profile and users queries, developer role is returned for developer accounts
+    const profile = await getUserProfileData(devUser.id);
+    expect(profile?.user.role).toBe("developer");
+
+    const all = await getAllUsers();
+    const found = all.find((u) => u.email === "zhangbohan0429@gmail.com");
+    expect(found?.role).toBe("developer");
+
+    const byEmail = await getUserByEmail("zhangbohan0429@gmail.com");
+    expect(byEmail?.role).toBe("developer");
+
+    const byId = await getUserById(devUser.id);
+    expect(byId?.role).toBe("developer");
   });
 
   test("developer can access all admin-only API routes", async () => {

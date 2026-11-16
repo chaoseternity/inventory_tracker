@@ -138,25 +138,62 @@ export class InvalidTagNameError extends Error {
 // User helpers
 // ---------------------------------------------------------------------------
 
+/**
+ * Automatically applies the effective role based on config/developers.json and ADMIN_EMAILS.
+ * Also triggers a background sync to persist the role to SQLite if out of sync.
+ */
+export function applyEffectiveUserRole<T extends { email?: string | null; role: Role }>(user: T): T {
+  if (user && user.email) {
+    if (isConfiguredDeveloperEmail(user.email)) {
+      if (user.role !== "developer") {
+        void sql`UPDATE users SET role = 'developer' WHERE LOWER(email) = LOWER(${user.email})`.catch(() => {});
+      }
+      return { ...user, role: "developer" as Role };
+    } else if (user.role === "developer") {
+      const fallbackRole: Role = isConfiguredAdminEmail(user.email) ? "admin" : "viewer";
+      void sql`UPDATE users SET role = ${fallbackRole} WHERE LOWER(email) = LOWER(${user.email})`.catch(() => {});
+      return { ...user, role: fallbackRole };
+    }
+  }
+  return user;
+}
+
+export async function syncConfiguredDevelopers(): Promise<void> {
+  try {
+    const devEmails = getDeveloperEmails();
+    for (const email of devEmails) {
+      await sql`UPDATE users SET role = 'developer' WHERE LOWER(email) = LOWER(${email}) AND role <> 'developer'`;
+    }
+  } catch {
+    // Non-fatal if schema is not ready yet
+  }
+}
+
 export async function getUserByEmail(email: string): Promise<User | undefined> {
   await ensureSchema();
+  await syncConfiguredDevelopers();
   const { rows } = await sql<User>`SELECT id, name, email, google_id, image, role, provider, created_at FROM users WHERE LOWER(email) = LOWER(${email})`;
-  return rows[0];
+  if (!rows[0]) return undefined;
+  return applyEffectiveUserRole(rows[0]);
 }
 
 export async function getUserById(id: number): Promise<User | undefined> {
   if (!Number.isInteger(id) || id <= 0) return undefined;
   await ensureSchema();
+  await syncConfiguredDevelopers();
   const { rows } = await sql<User>`SELECT id, name, email, google_id, image, role, provider, created_at FROM users WHERE id = ${id}`;
-  return rows[0];
+  if (!rows[0]) return undefined;
+  return applyEffectiveUserRole(rows[0]);
 }
 
 export async function getUserByName(name: string): Promise<User | undefined> {
   const trimmed = name.trim();
   if (!trimmed) return undefined;
   await ensureSchema();
+  await syncConfiguredDevelopers();
   const { rows } = await sql<User>`SELECT id, name, email, google_id, image, role, provider, created_at FROM users WHERE LOWER(name) = LOWER(${trimmed}) LIMIT 1`;
-  return rows[0];
+  if (!rows[0]) return undefined;
+  return applyEffectiveUserRole(rows[0]);
 }
 
 export async function getUserProfileData(userId: number): Promise<UserProfileData | undefined> {
@@ -445,12 +482,13 @@ export async function getUserProfileData(userId: number): Promise<UserProfileDat
 
 export async function getAllUsers(): Promise<User[]> {
   await ensureSchema();
+  await syncConfiguredDevelopers();
   const { rows } = await sql<User>`
     SELECT id, name, email, google_id, image, role, provider, created_at
     FROM users
     ORDER BY name ASC
   `;
-  return rows;
+  return rows.map(applyEffectiveUserRole);
 }
 
 export async function countUsers(): Promise<number> {

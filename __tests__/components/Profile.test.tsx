@@ -150,4 +150,26 @@ describe("ProfileClient Component", () => {
     expect(screen.getByText(/Viewing profile for/i)).toBeInTheDocument();
     expect(screen.getByText(/Back to Users/i)).toBeInTheDocument();
   });
+
+  test("renders developer role badge when user has developer role", () => {
+    const devProfileData: UserProfileData = {
+      ...mockProfileData,
+      user: {
+        ...mockProfileData.user,
+        role: "developer",
+      },
+    };
+
+    render(
+      <ProfileClient
+        initialData={devProfileData}
+        viewerRole="developer"
+        viewerId="2"
+        isSelf={true}
+      />
+    );
+
+    const devBadges = screen.getAllByText("developer");
+    expect(devBadges.length).toBeGreaterThanOrEqual(1);
+  });
 });

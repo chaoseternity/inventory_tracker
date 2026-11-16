@@ -1,5 +1,5 @@
 import { auth } from "@/lib/auth";
-import { getUserByEmail, getUserProfileData } from "@/lib/db";
+import { getUserByEmail, getUserProfileData, isConfiguredDeveloperEmail } from "@/lib/db";
 import { redirect } from "next/navigation";
 import { ProfileClient } from "@/components/ProfileClient";
 import { Card, CardContent } from "@/components/ui/card";
@@ -80,6 +80,10 @@ export default async function ProfilePage({ searchParams }: ProfilePageProps) {
         </Card>
       </div>
     );
+  }
+
+  if (isConfiguredDeveloperEmail(profileData.user.email)) {
+    profileData.user.role = "developer";
   }
 
   return (
