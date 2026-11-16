@@ -21,7 +21,14 @@ import {
   getUserByEmail,
   getUserById,
 } from "@/lib/db";
-import { isAdminRole, isVerifiedOrHigher, roleBadgeClass, ASSIGNABLE_ROLES } from "@/lib/utils";
+import {
+  isAdminRole,
+  isVerifiedOrHigher,
+  roleBadgeClass,
+  ASSIGNABLE_ROLES,
+  ROLE_LABELS,
+  formatRole,
+} from "@/lib/utils";
 import { POST as createEquipmentRoute } from "@/app/api/equipment/route";
 import { GET as listUsersRoute } from "@/app/api/users/route";
 import { PUT as updateUserRoute } from "@/app/api/users/[id]/route";
@@ -61,6 +68,17 @@ describe("developer role parity with admin", () => {
     expect(roleBadgeClass.developer).toBeTruthy();
     expect(ASSIGNABLE_ROLES).not.toContain("developer");
     expect(ASSIGNABLE_ROLES).toEqual(["admin", "verified", "viewer"]);
+
+    expect(formatRole("developer")).toBe("Developer");
+    expect(formatRole("admin")).toBe("Admin");
+    expect(formatRole("verified")).toBe("Verified");
+    expect(formatRole("viewer")).toBe("Viewer");
+    expect(ROLE_LABELS).toEqual({
+      developer: "Developer",
+      admin: "Admin",
+      verified: "Verified",
+      viewer: "Viewer",
+    });
   });
 
   test("DB supports developer role, counts it as admin-level, and protects sole remaining developer/admin", async () => {

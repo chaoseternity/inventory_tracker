@@ -169,7 +169,7 @@ describe("ProfileClient Component", () => {
       />
     );
 
-    const devBadges = screen.getAllByText("developer");
+    const devBadges = screen.getAllByText("Developer");
     expect(devBadges.length).toBeGreaterThanOrEqual(1);
   });
 });

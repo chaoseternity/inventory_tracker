@@ -45,10 +45,10 @@ describe("UsersManager Component", () => {
   test("renders users and prevents editing or deleting developer accounts", () => {
     render(<UsersManager users={users} currentUserId="1" />);
 
-    // Renders roles
-    expect(screen.getByText("developer")).toBeInTheDocument();
-    expect(screen.getByText("admin")).toBeInTheDocument();
-    expect(screen.getByText("viewer")).toBeInTheDocument();
+    // Renders roles capitalized
+    expect(screen.getByText("Developer")).toBeInTheDocument();
+    expect(screen.getByText("Admin")).toBeInTheDocument();
+    expect(screen.getByText("Viewer")).toBeInTheDocument();
 
     // Dev Dave cannot be edited or deleted
     expect(screen.queryByLabelText("Edit role for Dev Dave")).not.toBeInTheDocument();
@@ -75,5 +75,8 @@ describe("UsersManager Component", () => {
     const options = Array.from(select.querySelectorAll("option")).map((o) => o.value);
     expect(options).toEqual(["admin", "verified", "viewer"]);
     expect(options).not.toContain("developer");
+
+    const optionLabels = Array.from(select.querySelectorAll("option")).map((o) => o.textContent);
+    expect(optionLabels).toEqual(["Admin", "Verified", "Viewer"]);
   });
 });

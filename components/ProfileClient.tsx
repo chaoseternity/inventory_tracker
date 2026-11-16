@@ -25,7 +25,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { cn, roleBadgeClass, isAdminRole } from "@/lib/utils";
+import { cn, roleBadgeClass, isAdminRole, formatRole } from "@/lib/utils";
 import type { Role, UserProfileData, UserProfileCheckout } from "@/lib/types";
 import { EventDetailModal } from "@/components/EventDetailModal";
 import { HandoverModal } from "@/components/HandoverModal";
@@ -148,7 +148,7 @@ export function ProfileClient({
                     {user.name}
                   </h1>
                   <Badge className={cn(roleBadgeClass[user.role], "capitalize shrink-0")}>
-                    {user.role}
+                    {formatRole(user.role)}
                   </Badge>
                 </div>
 
@@ -642,7 +642,7 @@ export function ProfileClient({
                 <div className="flex justify-between border-b pb-2">
                   <span className="text-muted-foreground">Access Role</span>
                   <Badge className={cn(roleBadgeClass[user.role], "capitalize text-[10px]")}>
-                    {user.role}
+                    {formatRole(user.role)}
                   </Badge>
                 </div>
                 <div className="flex justify-between pt-0.5">

@@ -9,6 +9,18 @@ export function cn(...inputs: ClassValue[]) {
 export const ALL_ROLES: Role[] = ["developer", "admin", "verified", "viewer"];
 export const ASSIGNABLE_ROLES: Role[] = ["admin", "verified", "viewer"];
 
+export const ROLE_LABELS: Record<Role, string> = {
+  developer: "Developer",
+  admin: "Admin",
+  verified: "Verified",
+  viewer: "Viewer",
+};
+
+export function formatRole(role?: string | null): string {
+  if (!role) return "";
+  return ROLE_LABELS[role as Role] ?? (role.charAt(0).toUpperCase() + role.slice(1));
+}
+
 export function isAdminRole(role?: string | null): boolean {
   return role === "admin" || role === "developer";
 }

@@ -27,7 +27,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { cn, roleBadgeClass } from "@/lib/utils";
+import { cn, roleBadgeClass, formatRole } from "@/lib/utils";
 import type { Role } from "@/lib/types";
 import { Logo } from "@/components/Logo";
 
@@ -260,7 +260,7 @@ export function Sidebar({ userName, role }: SidebarProps) {
         <Link
           href="/dashboard/profile"
           className="group relative flex items-center h-10 w-full rounded-lg transition-colors hover:bg-accent/70 cursor-pointer min-w-0"
-          title={collapsed ? `${userName} (${role})` : "View your profile"}
+          title={collapsed ? `${userName} (${formatRole(role)})` : "View your profile"}
         >
           {/* Avatar Container: 40px wide, centered at 32px */}
           <div className="w-10 h-10 shrink-0 flex items-center justify-center">
@@ -281,8 +281,8 @@ export function Sidebar({ userName, role }: SidebarProps) {
             <span className="text-xs font-semibold truncate group-hover:text-primary transition-colors">
               {userName}
             </span>
-            <Badge className={cn(roleBadgeClass[role], "shrink-0 ml-1 text-[10px] px-1.5 py-0")}>
-              {role}
+            <Badge className={cn(roleBadgeClass[role], "shrink-0 ml-1 text-[10px] px-1.5 py-0 capitalize")}>
+              {formatRole(role)}
             </Badge>
           </div>
 
@@ -293,7 +293,7 @@ export function Sidebar({ userName, role }: SidebarProps) {
               className="absolute left-full ml-3 px-2.5 py-1 bg-popover text-popover-foreground text-xs font-semibold rounded-md shadow-md border border-border whitespace-nowrap pointer-events-none opacity-0 group-hover:opacity-100 translate-x-1 group-hover:translate-x-0 transition-all duration-150 z-50 flex items-center gap-1.5"
             >
               <span>{userName}</span>
-              <span className="text-[10px] uppercase font-bold text-muted-foreground">({role})</span>
+              <span className="text-[10px] uppercase font-bold text-muted-foreground">({formatRole(role)})</span>
             </div>
           )}
         </Link>

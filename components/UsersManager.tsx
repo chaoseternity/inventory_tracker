@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Trash2, Pencil, Check, X } from "lucide-react";
 import type { User, Role } from "@/lib/types";
-import { roleBadgeClass, ASSIGNABLE_ROLES } from "@/lib/utils";
+import { roleBadgeClass, ASSIGNABLE_ROLES, formatRole, cn } from "@/lib/utils";
 import { UserLink } from "./UserLink";
 import { readErrorMessage, networkErrorMessage } from "@/lib/fetch-error";
 
@@ -123,7 +123,7 @@ export function UsersManager({ users: initialUsers, currentUserId }: UsersManage
                           className="text-xs rounded-md border bg-background px-2 py-1 focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
                         >
                           {ROLE_OPTIONS.map((r) => (
-                            <option key={r} value={r}>{r}</option>
+                            <option key={r} value={r}>{formatRole(r)}</option>
                           ))}
                         </select>
                         <Button
@@ -148,7 +148,7 @@ export function UsersManager({ users: initialUsers, currentUserId }: UsersManage
                       </div>
                     ) : (
                       <div className="flex items-center gap-1.5">
-                        <Badge className={roleBadgeClass[user.role]}>{user.role}</Badge>
+                        <Badge className={cn(roleBadgeClass[user.role], "capitalize")}>{formatRole(user.role)}</Badge>
                         {!isSelf && !isDev && (
                           <Button
                             variant="ghost"
@@ -184,7 +184,7 @@ export function UsersManager({ users: initialUsers, currentUserId }: UsersManage
         </table>
       </div>
       <p className="text-xs text-muted-foreground">
-        {users.length} user{users.length !== 1 ? "s" : ""} total. Your own account and developer accounts cannot be modified here.
+        {users.length} user{users.length !== 1 ? "s" : ""} total. Your own account and Developer accounts cannot be modified here.
       </p>
     </div>
   );

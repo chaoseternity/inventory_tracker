@@ -29,7 +29,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { cn, roleBadgeClass } from "@/lib/utils";
+import { cn, roleBadgeClass, formatRole } from "@/lib/utils";
 import type { Role } from "@/lib/types";
 import { Logo } from "@/components/Logo";
 
@@ -192,8 +192,8 @@ export function MobileNav({ userName, role }: MobileNavProps) {
             <span className="text-sm font-semibold truncate flex-1 min-w-0 group-hover:text-primary transition-colors">
               {userName}
             </span>
-            <Badge className={cn(roleBadgeClass[role], "shrink-0")}>
-              {role}
+            <Badge className={cn(roleBadgeClass[role], "shrink-0 capitalize")}>
+              {formatRole(role)}
             </Badge>
           </Link>
           <Button
