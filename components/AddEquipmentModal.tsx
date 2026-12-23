@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { MapPin } from "lucide-react";
+import { ShelfLocationModal } from "@/components/ShelfLocationModal";
 import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
@@ -30,7 +32,7 @@ const AddSchema = z.object({
   description: z.string().optional(),
   serial_number: z.string().optional(),
   condition: z.enum(["Working", "Impaired", "Broken", "Missing", "Retired"]),
-  location: z.enum(["Media Room", "Showroom", "Control Room"]),
+  location: z.string().trim().min(1, "Please select a shelf location"),
   status: z.enum(["Available", "Unavailable (In Repairs)", "Unavailable (Broken)", "Unavailable (Missing)", "Unavailable (Retired)"]),
 });
 
@@ -61,6 +63,8 @@ export function AddEquipmentModal({ open, onClose, onCreated }: AddEquipmentModa
     };
   }, []);
 
+  const [shelfPickerOpen, setShelfPickerOpen] = useState(false);
+
   const {
     register,
     handleSubmit,
@@ -70,12 +74,13 @@ export function AddEquipmentModal({ open, onClose, onCreated }: AddEquipmentModa
     formState: { errors, isSubmitting },
   } = useForm<AddFormValues, unknown, AddFormValues>({
     resolver: zodResolver(AddSchema) as import("react-hook-form").Resolver<AddFormValues>,
-    defaultValues: { condition: "Working", status: "Available", location: "Media Room", tags: [] },
+    defaultValues: { condition: "Working", status: "Available", location: "", tags: [] },
   });
 
   const watchedTags = useWatch({ control, name: "tags" }) ?? [];
   const watchedCondition = useWatch({ control, name: "condition" }) ?? "Working";
   const watchedStatus = useWatch({ control, name: "status" }) ?? "Available";
+  const watchedLocation = useWatch({ control, name: "location" }) ?? "";
 
   // When condition changes, automatically handle statuses
   const handleConditionChange = (c: AddFormValues["condition"]) => {
@@ -140,7 +145,7 @@ export function AddEquipmentModal({ open, onClose, onCreated }: AddEquipmentModa
         setSubmitError(await readErrorMessage(res, "Failed to create equipment"));
         return;
       }
-      reset({ condition: "Working", status: "Available", location: "Media Room", tags: [] });
+      reset({ condition: "Working", status: "Available", location: "", tags: [] });
       await onCreated();
       onClose();
     } catch (err) {
@@ -149,6 +154,7 @@ export function AddEquipmentModal({ open, onClose, onCreated }: AddEquipmentModa
   }
 
   return (
+    <>
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
       <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto w-[95vw]">
         <DialogHeader>
@@ -189,15 +195,18 @@ export function AddEquipmentModal({ open, onClose, onCreated }: AddEquipmentModa
               </Select>
             </div>
             <div className="space-y-1">
-              <Label>Location *</Label>
-              <Select defaultValue="Media Room" onValueChange={(v) => setValue("location", v as AddFormValues["location"])}>
-                <SelectTrigger id="new-location"><SelectValue placeholder="Select location" /></SelectTrigger>
-                <SelectContent>
-                  {["Media Room", "Showroom", "Control Room"].map((loc) => (
-                    <SelectItem key={loc} value={loc}>{loc}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              <Label>Shelf Location *</Label>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setShelfPickerOpen(true)}
+                className="w-full justify-start gap-2 font-normal text-sm h-9"
+              >
+                <MapPin className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                <span className={watchedLocation ? "text-foreground truncate" : "text-muted-foreground truncate"}>
+                  {watchedLocation || "Select shelf on diagram..."}
+                </span>
+              </Button>
               {errors.location && <p className="text-xs text-destructive">{errors.location.message}</p>}
             </div>
             <div className="space-y-1">
@@ -225,5 +234,16 @@ export function AddEquipmentModal({ open, onClose, onCreated }: AddEquipmentModa
         </form>
       </DialogContent>
     </Dialog>
+
+    <ShelfLocationModal
+      open={shelfPickerOpen}
+      onOpenChange={setShelfPickerOpen}
+      mode="pick"
+      location={watchedLocation}
+      onSelectShelf={(fullLocation) => {
+        setValue("location", fullLocation, { shouldValidate: true });
+      }}
+    />
+    </>
   );
 }

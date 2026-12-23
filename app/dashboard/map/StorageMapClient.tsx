@@ -29,6 +29,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import Link from "next/link";
 import { EquipmentModal } from "@/components/EquipmentModal";
 import { StudioWallTable } from "./StudioWallTable";
 import type { StorageCabinet, StorageMapConfigCabinet, Role } from "@/lib/types";
@@ -372,19 +373,28 @@ export function StorageMapClient({
 
         <div className="flex flex-wrap items-center gap-2.5">
           {isAdmin ? (
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setConfigCabinets(configFromCabinets(cabinets));
-                setConfigError(null);
-                setDesignerOpen(true);
-              }}
-              className="gap-2 bg-background hover:bg-muted font-medium text-xs shadow-xs"
-            >
-              <Settings2 className="h-4 w-4 text-primary" />
-              Customize Storage Layout
-            </Button>
+            <>
+              <Link
+                href="/dashboard/map/edit"
+                className="inline-flex items-center gap-2 rounded-md bg-primary text-primary-foreground hover:bg-primary/90 h-8 px-3 font-medium text-xs shadow-xs transition-colors"
+              >
+                <Settings2 className="h-4 w-4" />
+                Edit Shelf Arrangement
+              </Link>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setConfigCabinets(configFromCabinets(cabinets));
+                  setConfigError(null);
+                  setDesignerOpen(true);
+                }}
+                className="gap-2 bg-background hover:bg-muted font-medium text-xs shadow-xs"
+              >
+                <Settings2 className="h-4 w-4 text-primary" />
+                Customize Storage Layout
+              </Button>
+            </>
           ) : (
             <Badge variant="outline" className="text-xs py-1 px-2.5 gap-1.5 text-muted-foreground bg-muted/30">
               <Lock className="h-3 w-3" />

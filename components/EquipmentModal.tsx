@@ -26,6 +26,7 @@ import { Badge } from "@/components/ui/badge";
 import { CheckoutForm } from "@/components/CheckoutForm";
 import { TagMultiSelect } from "@/components/TagMultiSelect";
 import { PrintLabelModal } from "@/components/PrintLabelModal";
+import { ShelfLocationModal } from "@/components/ShelfLocationModal";
 import { EventDetailModal } from "@/components/EventDetailModal";
 import { UserLink } from "@/components/UserLink";
 import { cn } from "@/lib/utils";
@@ -71,6 +72,7 @@ export function EquipmentModal({
   const [editingField, setEditingField] = useState<string | null>(null);
   const [showCheckout, setShowCheckout] = useState(false);
   const [printModalOpen, setPrintModalOpen] = useState(false);
+  const [shelfModalOpen, setShelfModalOpen] = useState(false);
   const [selectedEventId, setSelectedEventId] = useState<number | null>(null);
   const [eventDetailOpen, setEventDetailOpen] = useState(false);
   const [availableTags, setAvailableTags] = useState<string[]>([]);
@@ -100,6 +102,7 @@ export function EquipmentModal({
   useEffect(() => {
     if (!open || !equipmentId) {
       setPrintModalOpen(false);
+      setShelfModalOpen(false);
       return;
     }
     let cancelled = false;
@@ -109,6 +112,7 @@ export function EquipmentModal({
     setActionNotice(null);
     setShowCheckout(false);
     setPrintModalOpen(false);
+    setShelfModalOpen(false);
     setEditingField(null);
     (async () => {
       try {
@@ -403,14 +407,14 @@ export function EquipmentModal({
       ].sort((a, b) => b.returnDate.getTime() - a.returnDate.getTime())
     : [];
 
-  const isDetailsOpen = open && !printModalOpen;
+  const isDetailsOpen = open && !printModalOpen && !shelfModalOpen;
 
   return (
     <>
       <Dialog
         open={isDetailsOpen}
         onOpenChange={(o) => {
-          if (!o && !printModalOpen) {
+          if (!o && !printModalOpen && !shelfModalOpen) {
             onClose();
           }
         }}
@@ -448,16 +452,28 @@ export function EquipmentModal({
                     <TabsTrigger value="details">Details</TabsTrigger>
                     <TabsTrigger value="history">Checkout History</TabsTrigger>
                   </TabsList>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => setPrintModalOpen(true)}
-                    className="h-8 gap-1.5 text-xs"
-                  >
-                    <QrCode className="h-3.5 w-3.5" />
-                    Label / Barcode
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setShelfModalOpen(true)}
+                      className="h-8 gap-1.5 text-xs"
+                    >
+                      <MapPin className="h-3.5 w-3.5" />
+                      Locate on Shelf
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setPrintModalOpen(true)}
+                      className="h-8 gap-1.5 text-xs"
+                    >
+                      <QrCode className="h-3.5 w-3.5" />
+                      Label / Barcode
+                    </Button>
+                  </div>
                 </div>
 
                 {/* ── Details tab ── */}
@@ -736,6 +752,16 @@ export function EquipmentModal({
       equipment={equipment}
       open={open && printModalOpen}
       onClose={() => setPrintModalOpen(false)}
+    />
+
+    <ShelfLocationModal
+      open={open && shelfModalOpen}
+      onOpenChange={(o) => {
+        if (!o) setShelfModalOpen(false);
+      }}
+      mode="view"
+      location={equipment?.location}
+      equipmentName={equipment?.name}
     />
 
     <EventDetailModal
