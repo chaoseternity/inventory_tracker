@@ -50,7 +50,7 @@ import {
   getAllEvents,
   getEventById,
   batchUpsertEquipment,
-  ConfiguredAdminError,
+  ConfiguredDeveloperError,
   ReservationValidationError,
   StorageMapConfigError,
   InvalidTagNameError,
@@ -87,7 +87,7 @@ async function makeEquipment(name: string, extra: Partial<Parameters<typeof crea
 
 describe("data-layer fixes", () => {
   let sendEmailSpy: jest.SpyInstance;
-  const originalAdminEmails = process.env.ADMIN_EMAILS;
+  const originalDevEmails = process.env.DEVELOPER_EMAILS;
 
   beforeEach(() => {
     setTestDb(makeTestDb());
@@ -97,8 +97,8 @@ describe("data-layer fixes", () => {
   afterEach(() => {
     sendEmailSpy.mockRestore();
     setTestDb(null);
-    if (originalAdminEmails === undefined) delete process.env.ADMIN_EMAILS;
-    else process.env.ADMIN_EMAILS = originalAdminEmails;
+    if (originalDevEmails === undefined) delete process.env.DEVELOPER_EMAILS;
+    else process.env.DEVELOPER_EMAILS = originalDevEmails;
   });
 
   // -------------------------------------------------------------------------
@@ -386,18 +386,18 @@ describe("data-layer fixes", () => {
   // -------------------------------------------------------------------------
   describe("roles", () => {
     test("the first user to sign in is not made admin", async () => {
-      delete process.env.ADMIN_EMAILS;
+      delete process.env.DEVELOPER_EMAILS;
       const first = await upsertUser({ name: "First", email: "first@school.edu", google_id: "g1", image: null, provider: "google" });
       expect(first.role).toBe("viewer");
     });
 
-    test("ADMIN_EMAILS accounts cannot be demoted", async () => {
-      process.env.ADMIN_EMAILS = "boss@school.edu";
+    test("DEVELOPER_EMAILS accounts cannot be demoted", async () => {
+      process.env.DEVELOPER_EMAILS = "boss@school.edu";
       const boss = await upsertUser({ name: "Boss", email: "boss@school.edu", google_id: "gb", image: null, provider: "google" });
       await makeUser("Second Admin", "admin");
-      expect(boss.role).toBe("admin");
-      await expect(updateUserRole(boss.id, "viewer")).rejects.toBeInstanceOf(ConfiguredAdminError);
-      await expect(updateUserRole(boss.id, "viewer")).rejects.toThrow(/ADMIN_EMAILS/);
+      expect(boss.role).toBe("developer");
+      await expect(updateUserRole(boss.id, "viewer")).rejects.toBeInstanceOf(ConfiguredDeveloperError);
+      await expect(updateUserRole(boss.id, "viewer")).rejects.toThrow(/DEVELOPER_EMAILS/);
     });
   });
 

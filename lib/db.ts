@@ -44,19 +44,6 @@ import type {
 import { sendDeploymentInvitationEmail, sendOverdueReminderEmail } from "./email";
 import { sendClubWebhook } from "./webhook";
 
-function getAdminEmails(): Set<string> {
-  const raw = process.env.ADMIN_EMAILS ?? "";
-  return new Set(
-    raw.split(",").map((e) => e.trim().toLowerCase()).filter(Boolean)
-  );
-}
-
-/** True if the email is listed in ADMIN_EMAILS (such accounts are re-promoted on every login). */
-export function isConfiguredAdminEmail(email: string | null | undefined): boolean {
-  if (!email) return false;
-  return getAdminEmails().has(email.trim().toLowerCase());
-}
-
 export function getDeveloperEmails(): Set<string> {
   const raw = process.env.DEVELOPER_EMAILS ?? "";
   return new Set(
@@ -79,14 +66,6 @@ export class ConfiguredDeveloperError extends Error {
   constructor(message = "This account is a configured developer (DEVELOPER_EMAILS) and cannot be modified here.") {
     super(message);
     this.name = "ConfiguredDeveloperError";
-  }
-}
-
-/** updateUserRole: the target account is listed in ADMIN_EMAILS and cannot be demoted. */
-export class ConfiguredAdminError extends Error {
-  constructor(message = "This account is a configured administrator (ADMIN_EMAILS) and can't be demoted here.") {
-    super(message);
-    this.name = "ConfiguredAdminError";
   }
 }
 
@@ -130,7 +109,7 @@ export function applyEffectiveUserRole<T extends { email?: string | null; role: 
       }
       return { ...user, role: "developer" as Role };
     } else if (user.role === "developer") {
-      const fallbackRole: Role = isConfiguredAdminEmail(user.email) ? "admin" : "viewer";
+      const fallbackRole: Role = "viewer";
       void sql`UPDATE users SET role = ${fallbackRole} WHERE LOWER(email) = LOWER(${user.email})`.catch(() => {});
       return { ...user, role: fallbackRole };
     }
@@ -489,20 +468,16 @@ export async function upsertUser(params: {
   const normalizedEmail = params.email.trim().toLowerCase();
   const existing = await getUserByEmail(normalizedEmail);
   const isDevEmail = isConfiguredDeveloperEmail(normalizedEmail);
-  const adminEmails = getAdminEmails();
-  const isAdminEmail = adminEmails.has(normalizedEmail);
 
   if (existing) {
     let newRole: Role;
     if (isDevEmail) {
       newRole = "developer";
     } else if (existing.role === "developer" && !isDevEmail) {
-      // Demote if no longer in developers.json
-      newRole = isAdminEmail ? "admin" : (params.role ?? "viewer");
+      // Demote if no longer in DEVELOPER_EMAILS
+      newRole = params.role ?? "viewer";
     } else if (params.role) {
       newRole = params.role;
-    } else if (isAdminEmail && !isAdminRole(existing.role)) {
-      newRole = "admin";
     } else {
       newRole = existing.role;
     }
@@ -520,15 +495,13 @@ export async function upsertUser(params: {
     return (await getUserById(existing.id))!;
   }
 
-  // Developer role comes from developers.json.
-  // Admins come only from ADMIN_EMAILS or scripts/set-role.ts.
+  // Developer role comes from DEVELOPER_EMAILS.
+  // Admins are assigned via the Users page or scripts/set-role.ts.
   let role: Role = "viewer";
   if (isDevEmail) {
     role = "developer";
   } else if (params.role) {
     role = params.role;
-  } else if (isAdminEmail) {
-    role = "admin";
   }
 
   const { rows } = await sql<User>`
@@ -557,16 +530,11 @@ export async function updateUserRole(id: number, role: Role): Promise<{ success:
   if (role === "developer") {
     return {
       success: false,
-      error: "The developer role cannot be assigned via the website. Configure it in developers.json.",
+      error: "The developer role cannot be assigned via the website. Configure it in DEVELOPER_EMAILS.",
     };
   }
   if (isConfiguredDeveloperEmail(user.email)) {
     throw new ConfiguredDeveloperError();
-  }
-  if (!isAdminRole(role) && isConfiguredAdminEmail(user.email)) {
-    // upsertUser re-promotes ADMIN_EMAILS accounts on every login, so a demotion here would
-    // silently revert. Remove the address from ADMIN_EMAILS instead.
-    throw new ConfiguredAdminError();
   }
   if (isAdminRole(user.role) && !isAdminRole(role)) {
     // Conditional UPDATE so two concurrent demotions can't remove the last two admins.

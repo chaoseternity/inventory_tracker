@@ -471,15 +471,15 @@ describe("API error handling & validation", () => {
       expect(classifyError(new Error("Equipment already reserved between x and y."))?.status).toBe(409);
     });
 
-    test("ConfiguredAdminError from the data layer → 403 with its message", async () => {
+    test("ConfiguredDeveloperError from the data layer → 403 with its message", async () => {
       await asAdmin();
-      const other = await makeUser("Other Admin", "admin");
-      jest.spyOn(db, "updateUserRole").mockRejectedValue(new db.ConfiguredAdminError());
+      const other = await makeUser("Other Dev", "developer");
+      jest.spyOn(db, "updateUserRole").mockRejectedValue(new db.ConfiguredDeveloperError());
       const res = await updateUserRoute(jsonReq(`/api/users/${other.id}`, "PUT", { role: "viewer" }), {
         params: Promise.resolve({ id: String(other.id) }),
       });
       expect(res.status).toBe(403);
-      expect((await res.json()).error).toMatch(/ADMIN_EMAILS/);
+      expect((await res.json()).error).toMatch(/DEVELOPER_EMAILS/);
     });
   });
 
