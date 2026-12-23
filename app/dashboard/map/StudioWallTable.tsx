@@ -30,14 +30,6 @@ function renderHighlightedText(text: string, query: string) {
 
 interface StudioWallTableProps {
   cabinets: StorageCabinet[];
-  isAdmin: boolean;
-  isSavingMove: boolean;
-  search: string;
-  onAssignEquipment: (
-    item: { id: number; name: string; fromCabinetName: string; fromShelfName: string },
-    targetCabinet: string,
-    targetShelf: string
-  ) => Promise<void>;
   onSelectEquipment: (id: number) => void;
 }
 
