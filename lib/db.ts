@@ -98,7 +98,7 @@ export class InvalidTagNameError extends Error {
 // ---------------------------------------------------------------------------
 
 /**
- * Automatically applies the effective role based on config/developers.json and ADMIN_EMAILS.
+ * Automatically applies the effective role based on DEVELOPER_EMAILS.
  * Also triggers a background sync to persist the role to SQLite if out of sync.
  */
 export function applyEffectiveUserRole<T extends { email?: string | null; role: Role }>(user: T): T {
@@ -564,7 +564,7 @@ export async function deleteUser(id: number): Promise<{ success: boolean; error?
   if (isConfiguredDeveloperEmail(user.email)) {
     return {
       success: false,
-      error: "This account is a configured developer in developers.json and cannot be deleted here.",
+      error: "This account is a configured developer in DEVELOPER_EMAILS and cannot be deleted here.",
     };
   }
   if (isAdminRole(user.role)) {

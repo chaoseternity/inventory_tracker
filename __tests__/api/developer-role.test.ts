@@ -116,8 +116,10 @@ describe("developer role parity with admin", () => {
     expect(await countAdmins()).toBe(2);
   });
 
-  test("users in developers.json automatically receive developer role and cannot be modified via website", async () => {
-    // 1. developers.json has zhangbohan0429@gmail.com
+  test("users in DEVELOPER_EMAILS automatically receive developer role and cannot be modified via website", async () => {
+    const prevDevEmails = process.env.DEVELOPER_EMAILS;
+    process.env.DEVELOPER_EMAILS = "zhangbohan0429@gmail.com";
+    try {
     expect(isConfiguredDeveloperEmail("zhangbohan0429@gmail.com")).toBe(true);
     expect(getDeveloperEmails().has("zhangbohan0429@gmail.com")).toBe(true);
 
@@ -141,7 +143,7 @@ describe("developer role parity with admin", () => {
     );
     expect(updateAttempt.status).toBe(403);
     const errBody = await updateAttempt.json();
-    expect(errBody.error).toMatch(/developers\.json/i);
+    expect(errBody.error).toMatch(/DEVELOPER_EMAILS/i);
 
     // 3. Trying to assign developer role to a regular user via PUT /api/users/[id] is blocked (400 validation error)
     const viewer = await upsertUser({
@@ -172,6 +174,10 @@ describe("developer role parity with admin", () => {
 
     const byId = await getUserById(devUser.id);
     expect(byId?.role).toBe("developer");
+    } finally {
+      if (prevDevEmails === undefined) delete process.env.DEVELOPER_EMAILS;
+      else process.env.DEVELOPER_EMAILS = prevDevEmails;
+    }
   });
 
   test("developer can access all admin-only API routes", async () => {
