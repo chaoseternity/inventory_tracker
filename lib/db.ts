@@ -43,7 +43,6 @@ import type {
 } from "./types";
 import { sendDeploymentInvitationEmail, sendOverdueReminderEmail } from "./email";
 import { sendClubWebhook } from "./webhook";
-import developersConfig from "@/config/developers.json";
 
 function getAdminEmails(): Set<string> {
   const raw = process.env.ADMIN_EMAILS ?? "";
@@ -59,32 +58,13 @@ export function isConfiguredAdminEmail(email: string | null | undefined): boolea
 }
 
 export function getDeveloperEmails(): Set<string> {
-  const set = new Set<string>();
-  const rawList: unknown = Array.isArray(developersConfig)
-    ? developersConfig
-    : (developersConfig as { developers?: unknown[]; emails?: unknown[] })?.developers ??
-      (developersConfig as { developers?: unknown[]; emails?: unknown[] })?.emails ??
-      [];
-
-  if (Array.isArray(rawList)) {
-    for (const item of rawList) {
-      if (typeof item === "string" && item.trim()) {
-        set.add(item.trim().toLowerCase());
-      }
-    }
-  }
-
-  const envRaw = process.env.DEVELOPER_EMAILS ?? "";
-  if (envRaw) {
-    for (const e of envRaw.split(",")) {
-      if (e.trim()) set.add(e.trim().toLowerCase());
-    }
-  }
-
-  return set;
+  const raw = process.env.DEVELOPER_EMAILS ?? "";
+  return new Set(
+    raw.split(",").map((e) => e.trim().toLowerCase()).filter(Boolean)
+  );
 }
 
-/** True if the email is listed in developers.json (such accounts are assigned the developer role). */
+/** True if the email is listed in DEVELOPER_EMAILS (such accounts are assigned the developer role). */
 export function isConfiguredDeveloperEmail(email: string | null | undefined): boolean {
   if (!email) return false;
   return getDeveloperEmails().has(email.trim().toLowerCase());
@@ -94,9 +74,9 @@ export function isConfiguredDeveloperEmail(email: string | null | undefined): bo
 // Error types (route handlers can map these to 4xx responses)
 // ---------------------------------------------------------------------------
 
-/** updateUserRole: the target account is listed in developers.json and cannot be modified here. */
+/** updateUserRole: the target account is listed in DEVELOPER_EMAILS and cannot be modified here. */
 export class ConfiguredDeveloperError extends Error {
-  constructor(message = "This account is a configured developer in developers.json and cannot be modified here.") {
+  constructor(message = "This account is a configured developer (DEVELOPER_EMAILS) and cannot be modified here.") {
     super(message);
     this.name = "ConfiguredDeveloperError";
   }
