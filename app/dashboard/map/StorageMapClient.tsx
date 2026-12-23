@@ -30,6 +30,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { EquipmentModal } from "@/components/EquipmentModal";
+import { StudioWallTable } from "./StudioWallTable";
 import type { StorageCabinet, StorageMapConfigCabinet, Role } from "@/lib/types";
 import { cn, isAdminRole } from "@/lib/utils";
 import { readErrorMessage, networkErrorMessage } from "@/lib/fetch-error";
@@ -96,6 +97,7 @@ export function StorageMapClient({
   const [search, setSearch] = useState("");
   const [selectedEquipmentId, setSelectedEquipmentId] = useState<number | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"wall" | "zones">("wall");
 
   // Drag and drop state
   const [draggedEquipment, setDraggedEquipment] = useState<DraggedEquipment | null>(null);
@@ -421,18 +423,58 @@ export function StorageMapClient({
         </div>
       )}
 
-      {/* Search Bar */}
-      <div className="relative max-w-md">
-        <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-        <Input
-          placeholder="Filter equipment by name or serial number..."
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="pl-9 text-xs sm:text-sm bg-background"
-        />
+      {/* Search Bar & View Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative max-w-md flex-1 min-w-[220px]">
+          <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+          <Input
+            placeholder="Filter equipment by name, ID, serial, or tag..."
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="pl-9 text-xs sm:text-sm bg-background"
+          />
+        </div>
+        <div className="inline-flex items-center rounded-lg border bg-muted/40 p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setViewMode("wall")}
+            className={cn(
+              "px-3 py-1.5 rounded-md font-medium transition-colors",
+              viewMode === "wall"
+                ? "bg-background text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            Wall Table
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode("zones")}
+            className={cn(
+              "px-3 py-1.5 rounded-md font-medium transition-colors",
+              viewMode === "zones"
+                ? "bg-background text-foreground shadow-xs"
+                : "text-muted-foreground hover:text-foreground"
+            )}
+          >
+            Zone View
+          </button>
+        </div>
       </div>
 
-      {cabinets.length === 0 ? (
+      {viewMode === "wall" ? (
+        <StudioWallTable
+          cabinets={cabinets}
+          isAdmin={isAdmin}
+          isSavingMove={isSavingMove}
+          search={search}
+          onAssignEquipment={handleMoveEquipment}
+          onSelectEquipment={(id) => {
+            setSelectedEquipmentId(id);
+            setModalOpen(true);
+          }}
+        />
+      ) : cabinets.length === 0 ? (
         <Card className="border-dashed bg-muted/20">
           <CardContent className="py-12 text-center text-muted-foreground space-y-3">
             <Boxes className="h-10 w-10 mx-auto opacity-30 text-muted-foreground" />
