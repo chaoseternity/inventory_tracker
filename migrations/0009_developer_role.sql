@@ -1,8 +1,8 @@
 -- Migration 0009: Add 'developer' role to users.role CHECK constraint.
--- PRAGMA foreign_keys = OFF prevents DROP TABLE users from firing ON DELETE CASCADE / SET NULL
--- on child tables referencing users(id) while rebuilding the table.
+-- Cloudflare D1 ignores PRAGMA foreign_keys = OFF inside migrations; use defer_foreign_keys = ON
+-- so DROP TABLE users does not fail foreign key checks while rebuilding the table.
 
-PRAGMA foreign_keys = OFF;
+PRAGMA defer_foreign_keys = ON;
 
 CREATE TABLE users_new (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -21,5 +21,5 @@ SELECT id, name, email, google_id, image, role, provider, created_at FROM users;
 DROP TABLE users;
 ALTER TABLE users_new RENAME TO users;
 
-PRAGMA foreign_keys = ON;
+PRAGMA defer_foreign_keys = OFF;
 
