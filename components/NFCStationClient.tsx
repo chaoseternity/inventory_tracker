@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import {
   Barcode,
   RotateCcw,
@@ -198,6 +198,8 @@ export function NFCStationClient({
   // Inputs & Scanning
   const [nfcInput, setNfcInput] = useState("");
   const [popupBarcode, setPopupBarcode] = useState("");
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
   const [isProcessing, setIsProcessingState] = useState(false);
   // Mirrored in a ref so the sync engine can synchronously see a live request in flight.
   const isProcessingRef = useRef(false);
@@ -346,6 +348,8 @@ export function NFCStationClient({
 
   const nfcInputRef = useRef<HTMLInputElement | null>(null);
   const popupInputRef = useRef<HTMLInputElement | null>(null);
+  const suggestionContainerRef = useRef<HTMLDivElement | null>(null);
+  const suggestionItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   // Auto focus appropriate input
   useEffect(() => {
@@ -745,12 +749,134 @@ export function NFCStationClient({
     [cardsList, setIsProcessing]
   );
 
+  // Helper to highlight matching query text in predictions
+  function renderHighlightedText(text: string, query: string) {
+    const q = query.trim();
+    if (!q) return text;
+    const lowerText = text.toLowerCase();
+    const lowerQuery = q.toLowerCase();
+    const idx = lowerText.indexOf(lowerQuery);
+    if (idx === -1) return text;
+    return (
+      <>
+        {text.slice(0, idx)}
+        <span className="bg-primary/25 text-white font-semibold rounded-[2px] px-0.5">
+          {text.slice(idx, idx + q.length)}
+        </span>
+        {text.slice(idx + q.length)}
+      </>
+    );
+  }
+
+  // Predictions for the manual equipment ID / name / tag search bar inside the popup
+  const popupSuggestions = useMemo(() => {
+    if (popupMode === null) return [];
+    const q = popupBarcode.trim().toLowerCase();
+    if (!q) return [];
+
+    const activeIds = new Set(
+      (cardData?.activeCheckouts ?? []).map((c) => c.equipment_id)
+    );
+    const stagedIds = new Set(stagedItems.map((e) => e.id));
+
+    const scored: { item: Equipment; score: number }[] = [];
+
+    for (const item of equipmentList) {
+      const idStr = String(item.id);
+      const serialLower = (item.serial_number ?? "").toLowerCase();
+      const nameLower = item.name.toLowerCase();
+      const tagsLower = item.tags.map((t) => t.toLowerCase());
+
+      let matchScore = 0;
+      if (serialLower === q || idStr === q || nameLower === q) {
+        matchScore = 100;
+      } else if (
+        serialLower.startsWith(q) ||
+        idStr.startsWith(q) ||
+        nameLower.startsWith(q)
+      ) {
+        matchScore = 70;
+      } else if (tagsLower.some((t) => t === q)) {
+        matchScore = 60;
+      } else if (tagsLower.some((t) => t.startsWith(q))) {
+        matchScore = 45;
+      } else if (
+        serialLower.includes(q) ||
+        idStr.includes(q) ||
+        nameLower.includes(q)
+      ) {
+        matchScore = 30;
+      } else if (tagsLower.some((t) => t.includes(q))) {
+        matchScore = 20;
+      }
+
+      if (matchScore === 0) continue;
+
+      // Mode-aware boost so actionable items float to the top
+      if (popupMode === "return" && activeIds.has(item.id) && !stagedIds.has(item.id)) {
+        matchScore += 25;
+      } else if (
+        popupMode === "checkout" &&
+        item.status === "Available" &&
+        !stagedIds.has(item.id) &&
+        !activeIds.has(item.id)
+      ) {
+        matchScore += 15;
+      }
+
+      // Slightly demote already-staged items
+      if (stagedIds.has(item.id)) {
+        matchScore -= 10;
+      }
+
+      scored.push({ item, score: matchScore });
+    }
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return a.item.name.localeCompare(b.item.name);
+    });
+
+    return scored.slice(0, 12).map((s) => s.item);
+  }, [equipmentList, popupBarcode, popupMode, cardData, stagedItems]);
+
+  // Reset highlighted suggestion when the filtered list changes
+  useEffect(() => {
+    setActiveSuggestionIndex(-1);
+  }, [popupBarcode, popupMode]);
+
+  // Keep highlighted suggestion scrolled into view
+  useEffect(() => {
+    if (activeSuggestionIndex >= 0) {
+      suggestionItemRefs.current[activeSuggestionIndex]?.scrollIntoView({
+        block: "nearest",
+      });
+    }
+  }, [activeSuggestionIndex]);
+
+  // Close suggestion dropdown when clicking outside the search container
+  useEffect(() => {
+    if (!showSuggestions) return;
+    function handleOutsideClick(e: MouseEvent) {
+      if (
+        suggestionContainerRef.current &&
+        !suggestionContainerRef.current.contains(e.target as Node)
+      ) {
+        setShowSuggestions(false);
+      }
+    }
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, [showSuggestions]);
+
   // 2. OPEN SCANNING POPUP PAGE
   function openPopup(mode: "checkout" | "return") {
     if (isSyncingRef.current) return;
     setPopupMode(mode);
     setStagedItems([]);
     setPopupBarcode("");
+    setShowSuggestions(false);
+    setActiveSuggestionIndex(-1);
     setPopupMessage(null);
     playSound("scan");
   }
@@ -760,18 +886,22 @@ export function NFCStationClient({
     setPopupMode(null);
     setStagedItems([]);
     setPopupBarcode("");
+    setShowSuggestions(false);
+    setActiveSuggestionIndex(-1);
     setPopupMessage(null);
   }
 
   // 3. BARCODE SCANNED INSIDE POPUP (Appears One-by-One)
   const handleBarcodeInPopup = useCallback(
-    (rawBarcode: string) => {
+    (rawBarcode: string, explicitEquipment?: Equipment) => {
       if (isSyncingRef.current) return; // station locked while syncing
       const code = rawBarcode.trim();
-      if (!code || !cardDataRef.current) return;
+      if ((!code && !explicitEquipment) || !cardDataRef.current) return;
       setPopupBarcode("");
+      setShowSuggestions(false);
+      setActiveSuggestionIndex(-1);
 
-      const foundEquipment = findEquipment(code);
+      const foundEquipment = explicitEquipment ?? findEquipment(code);
       if (!foundEquipment) {
         playSound("error");
         setPopupMessage({
@@ -1760,10 +1890,20 @@ export function NFCStationClient({
           {/* Center Content: Scanner Bar & One-by-One Staged Equipment List */}
           <div className="flex-1 my-6 flex flex-col max-w-4xl w-full mx-auto overflow-hidden">
             {/* Scanner Input Bar */}
-            <div className="mb-4">
+            <div className="mb-4" ref={suggestionContainerRef}>
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
+                  if (
+                    showSuggestions &&
+                    activeSuggestionIndex >= 0 &&
+                    popupSuggestions[activeSuggestionIndex]
+                  ) {
+                    const selected = popupSuggestions[activeSuggestionIndex];
+                    handleBarcodeInPopup(selected.serial_number || String(selected.id), selected);
+                    popupInputRef.current?.focus();
+                    return;
+                  }
                   handleBarcodeInPopup(popupBarcode);
                 }}
                 className="flex gap-2"
@@ -1771,7 +1911,7 @@ export function NFCStationClient({
                 <div className="relative flex-1">
                   <ScanLine
                     className={cn(
-                      "absolute left-4 top-1/2 -translate-y-1/2 h-5 w-5 animate-pulse",
+                      "absolute left-4 top-1/2 -translate-y-1/2 h-5 w-5 animate-pulse z-10",
                       popupMode === "checkout" ? "text-emerald-400" : "text-blue-400"
                     )}
                   />
@@ -1779,11 +1919,175 @@ export function NFCStationClient({
                     ref={popupInputRef}
                     type="text"
                     value={popupBarcode}
-                    onChange={(e) => setPopupBarcode(e.target.value)}
+                    onChange={(e) => {
+                      setPopupBarcode(e.target.value);
+                      setShowSuggestions(true);
+                    }}
+                    onFocus={() => {
+                      if (popupBarcode.trim()) setShowSuggestions(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "ArrowDown" && showSuggestions && popupSuggestions.length > 0) {
+                        e.preventDefault();
+                        setActiveSuggestionIndex((prev) =>
+                          prev < popupSuggestions.length - 1 ? prev + 1 : 0
+                        );
+                      } else if (e.key === "ArrowUp" && showSuggestions && popupSuggestions.length > 0) {
+                        e.preventDefault();
+                        setActiveSuggestionIndex((prev) =>
+                          prev > 0 ? prev - 1 : popupSuggestions.length - 1
+                        );
+                      } else if (e.key === "Escape" && showSuggestions) {
+                        e.preventDefault();
+                        setShowSuggestions(false);
+                        setActiveSuggestionIndex(-1);
+                      }
+                    }}
                     disabled={isSyncing}
-                    placeholder="Scan equipment barcode with connected scanner..."
-                    className="pl-12 h-14 text-base font-semibold bg-neutral-900/90 text-white rounded-2xl border-neutral-700 focus-visible:ring-2 focus-visible:ring-primary shadow-inner"
+                    placeholder="Scan barcode or type equipment name, ID, or tag..."
+                    autoComplete="off"
+                    role="combobox"
+                    aria-expanded={showSuggestions && popupBarcode.trim().length > 0}
+                    aria-controls="equipment-search-suggestions"
+                    aria-autocomplete="list"
+                    className="pl-12 pr-10 h-14 text-base font-semibold bg-neutral-900/90 text-white rounded-2xl border-neutral-700 focus-visible:ring-2 focus-visible:ring-primary shadow-inner"
                   />
+                  {popupBarcode && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPopupBarcode("");
+                        setShowSuggestions(false);
+                        setActiveSuggestionIndex(-1);
+                        popupInputRef.current?.focus();
+                      }}
+                      aria-label="Clear search"
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-neutral-400 hover:text-white p-1 rounded-full transition-colors"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+
+                  {/* Predictive Search Dropdown (Google-style autocomplete) */}
+                  {showSuggestions && popupBarcode.trim().length > 0 && (
+                    <div
+                      id="equipment-search-suggestions"
+                      role="listbox"
+                      className="absolute left-0 right-0 top-full mt-2 z-50 rounded-2xl border border-neutral-700 bg-neutral-900/95 backdrop-blur-xl shadow-2xl overflow-hidden"
+                    >
+                      {popupSuggestions.length === 0 ? (
+                        <div className="px-4 py-5 text-center text-sm text-neutral-400">
+                          No equipment found matching{" "}
+                          <span className="font-semibold text-white">&ldquo;{popupBarcode.trim()}&rdquo;</span>
+                        </div>
+                      ) : (
+                        <>
+                          <ul className="max-h-72 overflow-y-auto divide-y divide-neutral-800/80 py-1">
+                            {popupSuggestions.map((item, idx) => {
+                              const isHighlighted = idx === activeSuggestionIndex;
+                              const isStaged = stagedItems.some((e) => e.id === item.id);
+                              const isCheckedOutByMember = cardData.activeCheckouts.some(
+                                (c) => c.equipment_id === item.id
+                              );
+
+                              let statusLabel: string = item.status;
+                              let statusClass = "border-neutral-600/60 text-neutral-300 bg-neutral-800/60";
+                              if (isStaged) {
+                                statusLabel = "Staged";
+                                statusClass = "border-neutral-600/60 text-neutral-400 bg-neutral-800/80";
+                              } else if (popupMode === "return") {
+                                if (isCheckedOutByMember) {
+                                  statusLabel = "With member";
+                                  statusClass = "border-blue-500/40 text-blue-300 bg-blue-500/10";
+                                } else {
+                                  statusLabel = "Not with member";
+                                  statusClass = "border-neutral-700 text-neutral-500 bg-neutral-800/40";
+                                }
+                              } else {
+                                if (isCheckedOutByMember) {
+                                  statusLabel = "With member (return?)";
+                                  statusClass = "border-amber-500/40 text-amber-300 bg-amber-500/10";
+                                } else if (item.status === "Available") {
+                                  statusClass = "border-emerald-500/40 text-emerald-300 bg-emerald-500/10";
+                                } else {
+                                  statusClass = "border-rose-500/40 text-rose-300 bg-rose-500/10";
+                                }
+                              }
+
+                              return (
+                                <li key={item.id} role="option" aria-selected={isHighlighted}>
+                                  <button
+                                    ref={(el) => {
+                                      suggestionItemRefs.current[idx] = el;
+                                    }}
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onMouseEnter={() => setActiveSuggestionIndex(idx)}
+                                    onClick={() => {
+                                      handleBarcodeInPopup(
+                                        item.serial_number || String(item.id),
+                                        item
+                                      );
+                                      popupInputRef.current?.focus();
+                                    }}
+                                    className={cn(
+                                      "w-full text-left px-4 py-3 flex items-center justify-between gap-3 transition-colors",
+                                      isHighlighted
+                                        ? "bg-neutral-800 text-white"
+                                        : "hover:bg-neutral-800/70 text-neutral-200"
+                                    )}
+                                  >
+                                    <div className="min-w-0 flex-1 space-y-1">
+                                      <div className="flex items-center gap-2 flex-wrap">
+                                        <span className="font-semibold text-sm text-white truncate">
+                                          {renderHighlightedText(item.name, popupBarcode)}
+                                        </span>
+                                        <span className="font-mono text-xs text-neutral-400">
+                                          #{renderHighlightedText(String(item.id), popupBarcode)}
+                                        </span>
+                                        {item.serial_number && (
+                                          <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-neutral-800 text-neutral-300 border border-neutral-700/80">
+                                            {renderHighlightedText(item.serial_number, popupBarcode)}
+                                          </span>
+                                        )}
+                                      </div>
+                                      {item.tags.length > 0 && (
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          {item.tags.slice(0, 5).map((tag) => (
+                                            <span
+                                              key={tag}
+                                              className="text-[11px] px-1.5 py-0.5 rounded-md bg-neutral-800/90 text-neutral-300 border border-neutral-700/60"
+                                            >
+                                              {renderHighlightedText(tag, popupBarcode)}
+                                            </span>
+                                          ))}
+                                          {item.tags.length > 5 && (
+                                            <span className="text-[11px] text-neutral-500">
+                                              +{item.tags.length - 5}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                    <Badge
+                                      variant="outline"
+                                      className={cn("shrink-0 text-[11px] font-medium", statusClass)}
+                                    >
+                                      {statusLabel}
+                                    </Badge>
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                          <div className="px-4 py-1.5 border-t border-neutral-800 bg-neutral-950/70 text-[11px] text-neutral-500 flex items-center justify-between">
+                            <span>{popupSuggestions.length} match{popupSuggestions.length === 1 ? "" : "es"}</span>
+                            <span className="hidden sm:inline">↑↓ navigate · Enter select · Esc close</span>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <Button
                   type="submit"
