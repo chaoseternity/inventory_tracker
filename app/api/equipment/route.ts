@@ -1,5 +1,5 @@
 import { auth } from "@/lib/auth";
-import { getAllEquipment, createEquipment } from "@/lib/db";
+import { getAllEquipment, createEquipment, findLabelCodeOwner } from "@/lib/db";
 import { NextRequest, NextResponse } from "next/server";
 import { toErrorResponse, validationErrorResponse } from "@/lib/api-errors";
 import { isAdminRole } from "@/lib/utils";
@@ -62,6 +62,18 @@ export async function POST(req: NextRequest) {
   }
 
   try {
+    if (parsed.data.serial_number) {
+      const codeOwner = await findLabelCodeOwner(parsed.data.serial_number);
+      if (codeOwner) {
+        return NextResponse.json(
+          {
+            error: `The label code "${parsed.data.serial_number.trim()}" is already used by "${codeOwner.name}". Each item needs its own code, or scanning it would bring up the wrong item.`,
+            existing_id: codeOwner.id,
+          },
+          { status: 409 }
+        );
+      }
+    }
     const item = await createEquipment(parsed.data);
     return NextResponse.json(item, { status: 201 });
   } catch (err: unknown) {

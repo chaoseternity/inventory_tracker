@@ -6,9 +6,8 @@
  *   npm run set-role -- --email=you@gmail.com --role=viewer
  *
  * The user must have signed in at least once (so their row exists in the DB).
- * Accounts listed in ADMIN_EMAILS cannot be demoted (they are re-promoted on every login);
- * remove them from ADMIN_EMAILS first.
- * The 'developer' role is assigned exclusively via config/developers.json.
+ * The 'developer' role is assigned exclusively via the DEVELOPER_EMAILS environment variable;
+ * accounts listed there cannot be changed here (remove them from DEVELOPER_EMAILS first).
  */
 
 import { getUserByEmail, updateUserRole } from "../lib/db";

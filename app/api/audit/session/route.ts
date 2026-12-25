@@ -8,6 +8,8 @@ import { isAdminRole } from "@/lib/utils";
 const StartAuditSchema = z.object({
   name: z.string({ error: "name must be a string" }).trim().max(200, "name cannot exceed 200 characters").nullable().optional(),
   notes: z.string({ error: "notes must be a string" }).trim().max(1000, "notes cannot exceed 1000 characters").nullable().optional(),
+  /** Cancel the audit in progress and start over. Without it, a second start is refused (409). */
+  replace_existing: z.boolean({ error: "replace_existing must be true or false" }).optional(),
 });
 
 export async function GET(req: NextRequest) {
@@ -79,6 +81,7 @@ export async function POST(req: NextRequest) {
       name,
       started_by: userId,
       notes,
+      replaceExisting: parsed.data.replace_existing === true,
     });
 
     const details = await getAuditSessionDetails(auditSession.id);

@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { EquipmentModal } from "@/components/EquipmentModal";
 import { cn } from "@/lib/utils";
 import type { Checkout, Equipment, Role } from "@/lib/types";
+import { findEquipmentByCode as matchEquipmentCode } from "@/lib/equipment-code";
 
 interface QRScannerClientProps {
   equipment: Equipment[];
@@ -38,26 +39,11 @@ function playScanBeep() {
 function findEquipmentByCode(equipmentList: Equipment[], rawCode: string): Equipment | undefined {
   const code = rawCode.trim();
   if (!code) return undefined;
-  const lowerCode = code.toLowerCase();
 
-  // 1. Direct Equipment ID (serial_number) match (e.g. LP-KAM-001, SD-V-01)
-  const bySerial = equipmentList.find(
-    (e) => e.serial_number && e.serial_number.toLowerCase() === lowerCode
-  );
-  if (bySerial) return bySerial;
-
-  // 2. Direct Name match
-  const byName = equipmentList.find(
-    (e) => e.name.toLowerCase() === lowerCode
-  );
-  if (byName) return byName;
-
-  // 3. Direct DB ID match (if numeric)
-  if (/^\d+$/.test(code)) {
-    const numId = Number(code);
-    const byId = equipmentList.find((e) => e.id === numId);
-    if (byId) return byId;
-  }
+  // 1-3. Serial number, printed "EQ-<id>" label (what a label carries when the item has no
+  // serial), name, then a bare database id: the shared rules in lib/equipment-code.ts.
+  const direct = matchEquipmentCode(equipmentList, code);
+  if (direct) return direct;
 
   // 4. URL extraction (e.g. https://.../equipment/12 or ?id=12 or ?eq=SD-V-01)
   try {

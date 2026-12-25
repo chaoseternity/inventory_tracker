@@ -14,6 +14,13 @@ const BatchItemSchema = z.object({
   description: z.string().trim().max(2000).nullable().optional(),
   condition: z.enum(["Working", "Impaired", "Broken", "Missing", "Retired"]).default("Working"),
   location: z.string().trim().max(200).default("Media Room"),
+  /** Cells that were blank in the sheet: an existing item keeps its current value for them. */
+  blank_fields: z.array(z.enum(["name", "description", "condition", "location", "tags"])).max(5).optional(),
+  /**
+   * For rows without a serial number: the existing item the import dialog paired this row with,
+   * or null when the dialog decided the row is a new item (see lib/import-match.ts).
+   */
+  match_id: z.number().int().positive().nullable().optional(),
 });
 
 /**

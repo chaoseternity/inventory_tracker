@@ -1,19 +1,24 @@
 import { auth } from "@/lib/auth";
 import {
   nfcReturn,
-  getAllEquipment,
+  returnCheckouts,
   getEquipmentById,
+  getEquipmentByIds,
+  getOpenCheckoutsByEquipmentIds,
+  findEquipmentRowByCode,
   getNfcCardByValue,
   getUserByEmail,
   normalizeOccurredAt,
   assertCardMember,
   findReplayedNfcReturn,
+  findReplayedNfcActions,
 } from "@/lib/db";
 import { NextRequest, NextResponse } from "next/server";
 import { validationErrorResponse } from "@/lib/api-errors";
 import { z } from "zod";
 import { nfcErrorResponse } from "../errors";
 import { isAdminRole } from "@/lib/utils";
+import type { Checkout, NFCCard } from "@/lib/types";
 
 const NfcReturnSchema = z.object({
   equipment_id: z.number().int().positive().optional(),
@@ -29,25 +34,20 @@ const NfcReturnSchema = z.object({
   client_action_id: z.string().trim().max(100).optional(),
 });
 
-function findEquipmentByBarcode(equipmentList: Awaited<ReturnType<typeof getAllEquipment>>, rawCode: string) {
-  const code = rawCode.trim().toLowerCase();
-  if (!code) return undefined;
-
-  const bySerial = equipmentList.find(
-    (e) => e.serial_number && e.serial_number.toLowerCase() === code
-  );
-  if (bySerial) return bySerial;
-
-  const byName = equipmentList.find((e) => e.name.toLowerCase() === code);
-  if (byName) return byName;
-
-  if (/^\d+$/.test(code)) {
-    const numId = Number(code);
-    const byId = equipmentList.find((e) => e.id === numId);
-    if (byId) return byId;
-  }
-
-  return undefined;
+/**
+ * May this member barcode return this loan? Yes when the loan was made with the same barcode,
+ * under the same member name, or under the account the barcode is linked to.
+ */
+function cardMayReturn(
+  card: NFCCard,
+  cardValue: string,
+  loan: { nfc_value?: string | null; nfc_id?: string | null; checked_out_by?: number | null; checked_out_by_name?: string | null }
+): boolean {
+  const value = cardValue.toLowerCase();
+  if (loan.nfc_value && loan.nfc_value.toLowerCase() === value) return true;
+  if (loan.nfc_id && loan.nfc_id.toLowerCase() === value) return true;
+  if (loan.checked_out_by_name === card.member_name) return true;
+  return card.user_id != null && loan.checked_out_by != null && card.user_id === loan.checked_out_by;
 }
 
 export async function POST(req: NextRequest) {
@@ -103,46 +103,51 @@ export async function POST(req: NextRequest) {
     const findPriorReturn = (eqId: number) =>
       occurredAt && card ? findReplayedNfcReturn(eqId, cardValue, occurredAt) : Promise.resolve(undefined);
 
-    // Handle batch return: validate every item first so a rejection changes nothing.
+    // Batch return: validate every item first so a rejection changes nothing, then close all
+    // the loans in ONE transaction, with a fixed number of database round trips.
     if (equipment_ids && equipment_ids.length > 0) {
       const uniqueEqIds = Array.from(new Set(equipment_ids));
+      const found = new Map((await getEquipmentByIds(uniqueEqIds)).map((e) => [e.id, e]));
+      const openLoans = await getOpenCheckoutsByEquipmentIds(uniqueEqIds);
+      const replayed =
+        occurredAt && card
+          ? await findReplayedNfcActions("return", uniqueEqIds, cardValue, occurredAt)
+          : new Map<number, Checkout>();
+
       const toReturn: number[] = [];
-      const alreadyApplied = [];
+      const alreadyApplied: Checkout[] = [];
       for (const eqId of uniqueEqIds) {
-        const eq = await getEquipmentById(eqId);
+        const eq = found.get(eqId);
         if (!eq) {
           return NextResponse.json({ error: `Equipment ID ${eqId} not found` }, { status: 404 });
         }
-        const prior = await findPriorReturn(eqId);
+        const prior = replayed.get(eqId);
         if (prior) {
           alreadyApplied.push(prior);
           continue;
         }
-        if (!eq.active_checkout) {
+        const loan = openLoans.get(eqId);
+        if (!loan) {
           return NextResponse.json(
             { error: `"${eq.name}" is not currently checked out.` },
             { status: 409 }
           );
         }
         if (card) {
-          const isSameCard =
-            (eq.active_checkout.nfc_value && eq.active_checkout.nfc_value.toLowerCase() === cardValue.toLowerCase()) ||
-            (eq.active_checkout.nfc_id && eq.active_checkout.nfc_id.toLowerCase() === cardValue.toLowerCase());
-
-          if (!isSameCard && eq.active_checkout.checked_out_by_name !== card.member_name) {
+          if (!cardMayReturn(card, cardValue, loan)) {
             return NextResponse.json(
-              { error: `"${eq.name}" is checked out to ${eq.active_checkout.checked_out_by_name}, not this NFC card.` },
+              { error: `"${eq.name}" is checked out to ${loan.checked_out_by_name}, not this NFC card.` },
               { status: 409 }
             );
           }
         } else if (!isAdmin) {
-          const checkedOutById = eq.active_checkout.checked_out_by;
+          const checkedOutById = loan.checked_out_by;
           const isBorrower =
             checkedOutById !== null && Number.isInteger(callerId) && callerId === checkedOutById;
 
           if (!isBorrower) {
             return NextResponse.json(
-              { error: `Forbidden: "${eq.name}" is checked out to ${eq.active_checkout.checked_out_by_name}. Only the borrower or an Admin can return it.` },
+              { error: `Forbidden: "${eq.name}" is checked out to ${loan.checked_out_by_name}. Only the borrower or an Admin can return it.` },
               { status: 403 }
             );
           }
@@ -150,11 +155,8 @@ export async function POST(req: NextRequest) {
         toReturn.push(eqId);
       }
 
-      const checkouts = [...alreadyApplied];
-      for (const eqId of toReturn) {
-        const c = await nfcReturn(eqId, { occurredAt, nfcValue: cardValue || null });
-        checkouts.push(c);
-      }
+      const closed = await returnCheckouts(toReturn, { returned_at: occurredAt });
+      const checkouts = [...alreadyApplied, ...closed];
       return NextResponse.json(
         withActionId({
           success: true,
@@ -172,8 +174,8 @@ export async function POST(req: NextRequest) {
     }
 
     if (!equipmentId && barcode) {
-      const allEq = await getAllEquipment();
-      const found = findEquipmentByBarcode(allEq, barcode);
+      // Serial, printed "EQ-<id>" label, name, then bare database id (lib/equipment-code.ts).
+      const found = await findEquipmentRowByCode(barcode);
       if (!found) {
         return NextResponse.json({ error: `Equipment not found for code: "${barcode}"` }, { status: 404 });
       }
@@ -198,11 +200,7 @@ export async function POST(req: NextRequest) {
 
     // Verify authorization for single item return
     if (card) {
-      const isSameCard =
-        (equipment.active_checkout.nfc_value && equipment.active_checkout.nfc_value.toLowerCase() === cardValue.toLowerCase()) ||
-        (equipment.active_checkout.nfc_id && equipment.active_checkout.nfc_id.toLowerCase() === cardValue.toLowerCase());
-
-      if (!isSameCard && equipment.active_checkout.checked_out_by_name !== card.member_name) {
+      if (!cardMayReturn(card, cardValue, equipment.active_checkout)) {
         return NextResponse.json({
           error: `This equipment is checked out to ${equipment.active_checkout.checked_out_by_name}, not this NFC card.`,
         }, { status: 409 });

@@ -21,7 +21,8 @@ export const SCHEMA_SQL = `
     member_name TEXT    NOT NULL,
     notes       TEXT,
     created_at  TEXT    NOT NULL DEFAULT (datetime('now')),
-    updated_at  TEXT    NOT NULL DEFAULT (datetime('now'))
+    updated_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+    user_id     INTEGER REFERENCES users(id) ON DELETE SET NULL
   );
 
   CREATE TABLE IF NOT EXISTS tags (
@@ -218,6 +219,15 @@ export const SCHEMA_SQL = `
     updated_at TEXT    NOT NULL DEFAULT (datetime('now'))
   );
 
+  CREATE TABLE IF NOT EXISTS ai_chat_usage (
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    day        TEXT    NOT NULL,
+    count      INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT    NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (user_id, day)
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_nfc_cards_user ON nfc_cards(user_id);
   CREATE INDEX IF NOT EXISTS idx_reminders_checkout ON checkout_reminders(checkout_id, reminder_type);
   CREATE INDEX IF NOT EXISTS idx_reservations_eq_time ON reservations(equipment_id, start_time, end_time);
   CREATE INDEX IF NOT EXISTS idx_reservations_user ON reservations(reserved_by);

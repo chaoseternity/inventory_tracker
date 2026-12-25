@@ -143,7 +143,13 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 | `AZURE_AD_TENANT_ID` | Microsoft 365 Tenant ID. | Optional | `common` or tenant GUID |
 | `GOOGLE_CLIENT_ID` | Google Cloud Console OAuth Client ID. | Optional | `12345...apps.googleusercontent.com` |
 | `GOOGLE_CLIENT_SECRET` | Google Cloud Console OAuth Client Secret. | Optional | `GOCSPX-...` |
-| `ADMIN_EMAILS` | Comma-separated list of emails automatically granted `admin` role on login. | **Yes** | `admin@example.com` |
+| `DEVELOPER_EMAILS` | Comma-separated emails that get the `developer` role (the only way to get it). Admins are appointed on the Users page or with `npm run set-role`. | **Yes** | `you@example.com` |
+| `ALLOWED_EMAIL_DOMAINS` | Comma-separated email domains allowed to sign in with any provider. Empty = anyone with a Google/Microsoft account can sign in as `viewer`. | Optional | `school.edu.sg` |
+| `MICROSOFT_ALLOWED_DOMAIN` | Extra single-domain restriction for Microsoft sign-ins only. | Optional | `school.edu.sg` |
+| `CRON_SECRET` | Shared secret for `/api/cron/reminders`. **The daily reminder job does not run without it.** | Required for reminders | long random string |
+| `KIOSK_LOAN_HOURS` | Hours until a loan made at the kiosk is due. `0` = no due date. | Optional | `24` |
+| `AI_CHAT_DAILY_LIMIT` | AI assistant questions per member/admin per day (UTC). `0` = off, `unlimited` = no cap. | Optional | `50` |
+| `AI_CHAT_DAILY_LIMIT_VIEWER` | Same, for `viewer` accounts (anyone who signed in but is not verified). | Optional | `10` |
 | `GEMINI_API_KEY` | Google Gemini API key for AI SOP chat assistant. | Optional | `AIzaSy...` |
 | `GEMINI_MODEL` | Primary Gemini model ID. | Optional | `gemini-3.5-flash-lite` |
 | `SMTP_HOST` | SMTP server host for checkout reminder emails. | Optional | `smtp.gmail.com` |
@@ -151,6 +157,8 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 | `SMTP_USER` | SMTP username / email address. | Optional | `inventory@gmail.com` |
 | `SMTP_PASS` | SMTP application password. | Optional | `xxxx xxxx xxxx xxxx` |
 | `SMTP_FROM` | Sender name and address for automated emails. | Optional | `"Inventory Tracker" <inventory@gmail.com>` |
+| `DISCORD_WEBHOOK_URL` / `SLACK_WEBHOOK_URL` / `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID` | Club channel for notifications, including overdue loans that have no account to email. | Optional | |
+| `NEXT_PUBLIC_APP_TIMEZONE` | IANA time zone used to show dates and end-of-day due dates. | Optional | `Asia/Singapore` |
 
 ---
 
@@ -218,6 +226,18 @@ For dedicated equipment sign-out desks using an external USB or Bluetooth barcod
    *(Or navigate directly to `/dashboard/nfc` in Google Chrome or Microsoft Edge).*
 3. Scan a member's ID barcode to immediately pull up their active loans or start checking out/returning equipment via barcode scans.
 
+**Linking a barcode to an account.** A member barcode can be linked to the member's account
+(`user_id` when registering it via `POST /api/nfc/card`, or later with `PATCH /api/nfc/card/<id>`,
+admin only). Loans made with a linked barcode appear on the member's profile, can be returned from
+their account and receive due-soon / overdue emails. Loans made with an unlinked barcode are still
+recorded under the name on the barcode; when they become overdue they are reported to the club
+channel instead. Kiosk loans are due `KIOSK_LOAN_HOURS` after checkout (default 24).
+
+**Spreadsheet import.** Blank cells never overwrite an existing item: a sheet with only `ID` and
+`Name` columns leaves descriptions, conditions, locations and tags as they are. In the `Tag`
+column a blank cell means "same as the row above" and `(untagged)` means "no tags". Rows without
+an ID are paired one-to-one with items of the same name.
+
 ---
 
 ## Available Scripts
@@ -258,7 +278,8 @@ The production deployment runs as an edge-rendered serverless application on Clo
 4. **Set Production Secrets**:
    ```bash
    npx wrangler secret put AUTH_SECRET
-   npx wrangler secret put ADMIN_EMAILS
+   npx wrangler secret put DEVELOPER_EMAILS
+   npx wrangler secret put CRON_SECRET        # required for the daily reminder job
    npx wrangler secret put AZURE_AD_CLIENT_ID
    npx wrangler secret put AZURE_AD_CLIENT_SECRET
    npx wrangler secret put GOOGLE_CLIENT_ID
@@ -270,6 +291,17 @@ The production deployment runs as an edge-rendered serverless application on Clo
    ```bash
    npm run deploy
    ```
+
+> [!IMPORTANT]
+> Always apply migrations (`npm run db:migration:remote`) **before** deploying a version that
+> adds one. Take a backup first (`npx wrangler d1 export inventory-tracker-db --remote --output backup.sql`):
+> migrations that rebuild a table are covered by `__tests__/api/migrations.test.ts`, which runs
+> every migration against seeded data and fails if any row is lost.
+
+**Scheduled reminders.** `wrangler.toml` declares a daily cron trigger. Cloudflare delivers it to
+the `scheduled` handler in [`custom-worker.ts`](custom-worker.ts) (the Worker entry point, which
+wraps the generated `.open-next/worker.js`), and that handler calls `/api/cron/reminders` with
+`CRON_SECRET`. If the secret is missing the run is reported as failed in the Cloudflare dashboard.
 
 ### Vercel + PostgreSQL (Alternative)
 
