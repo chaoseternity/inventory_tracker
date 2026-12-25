@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { InvalidOccurredAtError } from "@/lib/db";
+import { InvalidOccurredAtError, KioskBatchConflictError, NfcCardError } from "@/lib/db";
 import { isInternalErrorMessage } from "@/lib/api-errors";
 
 /**
@@ -30,6 +30,13 @@ export function nfcErrorResponse(err: unknown, fallback: string): NextResponse {
       { status: 500 }
     );
   }
+  // The whole batch was refused because an item was taken meanwhile: nothing was saved.
+  if (err instanceof KioskBatchConflictError) {
+    return NextResponse.json({ error: message }, { status: 409 });
+  }
+  if (err instanceof NfcCardError) {
+    return NextResponse.json({ error: message }, { status: /not found/i.test(message) ? 404 : 400 });
+  }
   if (/^Invalid (equipment|NFC card) ID/i.test(message)) {
     return NextResponse.json({ error: message }, { status: 400 });
   }
@@ -37,7 +44,7 @@ export function nfcErrorResponse(err: unknown, fallback: string): NextResponse {
     return NextResponse.json({ error: message }, { status: 404 });
   }
   if (
-    /not available|already checked out|no active checkout|now belongs to|already exists/i.test(
+    /not available|already checked out|already reserved|no active checkout|now belongs to|already exists|still has equipment/i.test(
       message
     )
   ) {

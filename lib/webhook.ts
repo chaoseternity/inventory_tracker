@@ -179,6 +179,15 @@ interface ProviderJob {
   includeBody?: boolean;
 }
 
+/** True when at least one club notification channel (Discord, Slack or Telegram) is set up. */
+export function isClubWebhookConfigured(): boolean {
+  return Boolean(
+    process.env.DISCORD_WEBHOOK_URL ||
+      process.env.SLACK_WEBHOOK_URL ||
+      (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID)
+  );
+}
+
 /**
  * Dispatches rich notification embeds to Discord, Slack, and/or Telegram webhooks.
  * Providers are called in parallel with a per-request timeout. Never throws: failures are

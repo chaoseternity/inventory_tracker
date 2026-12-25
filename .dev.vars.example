@@ -7,4 +7,46 @@ AZURE_AD_CLIENT_SECRET=your-azure-client-secret
 AZURE_AD_TENANT_ID=common
 AUTH_SECRET=generate-with-openssl-rand-base64-32
 AUTH_URL=http://localhost:8787
-ADMIN_EMAILS=you@example.com
+
+# Accounts that get the developer role (comma-separated). This is the only way to get it.
+# Admins are appointed on the Users page or with `npm run set-role`; there is no ADMIN_EMAILS.
+DEVELOPER_EMAILS=you@example.com
+
+# --- Who may sign in -----------------------------------------------------------------
+# Comma-separated email domains allowed to sign in with ANY provider. Leave empty to let
+# anyone with a Google/Microsoft account sign in (they start as "viewer").
+ALLOWED_EMAIL_DOMAINS=
+# Extra restriction for Microsoft sign-ins only (single domain). Empty = no restriction.
+MICROSOFT_ALLOWED_DOMAIN=
+
+# --- Daily reminder job ----------------------------------------------------------------
+# Shared secret for /api/cron/reminders. Required for the scheduled job to run at all:
+# the Cloudflare cron trigger (and Vercel Cron) authenticate with it.
+CRON_SECRET=change-me-to-a-long-random-string
+
+# --- Loans made at the kiosk -------------------------------------------------------------
+# Hours until a kiosk loan is due (default 24). 0 = kiosk loans get no due date.
+KIOSK_LOAN_HOURS=24
+
+# --- AI assistant ------------------------------------------------------------------------
+GEMINI_API_KEY=
+# Questions per account per day (UTC). 0 = off for that group, "unlimited" = no cap.
+AI_CHAT_DAILY_LIMIT=50
+AI_CHAT_DAILY_LIMIT_VIEWER=10
+
+# --- Email (reminders, event invitations) -------------------------------------------------
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_SECURE=false
+SMTP_USER=
+SMTP_PASS=
+SMTP_FROM="Inventory Tracker <inventory@example.com>"
+
+# --- Club channel notifications (all optional) ---------------------------------------------
+DISCORD_WEBHOOK_URL=
+SLACK_WEBHOOK_URL=
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_CHAT_ID=
+
+# Time zone used when showing dates and "end of day" due dates (IANA name).
+# NEXT_PUBLIC_APP_TIMEZONE=Asia/Singapore

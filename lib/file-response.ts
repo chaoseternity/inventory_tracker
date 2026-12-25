@@ -15,6 +15,16 @@ function toAsciiFallback(name: string): string {
   return name.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "document";
 }
 
+/** If-None-Match comparison (weak comparison, list or "*"), per RFC 9110. */
+function etagMatches(ifNoneMatch: string, etag: string): boolean {
+  const strip = (v: string) => v.trim().replace(/^W\//, "");
+  const target = strip(etag);
+  return ifNoneMatch.split(",").some((candidate) => {
+    const c = candidate.trim();
+    return c === "*" || strip(c) === target;
+  });
+}
+
 /**
  * Builds a hardened HTTP response for streaming a stored R2 file.
  * Only PDFs (and optionally safe raster images) may render inline; HTML/SVG/XML/Office
@@ -26,8 +36,10 @@ export function buildStoredFileResponse(params: {
   mimeType?: string | null;
   forceDownload: boolean;
   allowInlineImages?: boolean;
+  /** The request's If-None-Match header, so an unchanged file is answered with 304. */
+  ifNoneMatch?: string | null;
 }): NextResponse {
-  const { stored, fileName, mimeType, forceDownload, allowInlineImages = false } = params;
+  const { stored, fileName, mimeType, forceDownload, allowInlineImages = false, ifNoneMatch } = params;
   const downloadName = sanitizeDownloadName(fileName);
   const asciiName = toAsciiFallback(downloadName);
 
@@ -48,15 +60,27 @@ export function buildStoredFileResponse(params: {
     `${dispositionType}; filename="${asciiName}"; filename*=UTF-8''${encodeURIComponent(downloadName)}`
   );
   headers.set("X-Content-Type-Options", "nosniff");
-  headers.set("Cache-Control", "private, max-age=3600");
-  if (stored.size > 0) {
-    headers.set("Content-Length", String(stored.size));
-  }
+  // The URL is the same before and after a file is replaced (and after it is deleted or the
+  // viewer loses access), so the browser must ask every time instead of showing its copy for
+  // up to an hour. With the ETag the answer for an unchanged file is a body-less 304.
+  headers.set("Cache-Control", "private, no-cache");
   if (stored.etag) {
     headers.set("ETag", stored.etag);
   }
   if (dispositionType === "attachment") {
     headers.set("Content-Security-Policy", "sandbox");
+  }
+
+  if (stored.etag && ifNoneMatch && etagMatches(ifNoneMatch, stored.etag)) {
+    const body = stored.body as { cancel?: () => Promise<void> } | ArrayBuffer;
+    if (body && typeof (body as { cancel?: unknown }).cancel === "function") {
+      void (body as { cancel: () => Promise<void> }).cancel().catch(() => undefined);
+    }
+    return new NextResponse(null, { status: 304, headers });
+  }
+
+  if (stored.size > 0) {
+    headers.set("Content-Length", String(stored.size));
   }
 
   return new NextResponse(stored.body as unknown as BodyInit, {

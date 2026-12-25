@@ -2,13 +2,43 @@ import * as XLSX from "xlsx";
 import type { Condition, Equipment } from "@/lib/types";
 import { sortEquipmentById } from "@/lib/utils";
 
+/** A cell that was blank in the sheet (see BatchUpsertItem.blank_fields in lib/db.ts). */
+export type ParsedBlankField = "name" | "description" | "condition" | "location" | "tags";
+
 export interface ParsedEquipmentItem {
   name: string;
   serial_number: string | null;
   tags: string[];
   description: string | null;
+  /** The sheet's condition, or the default for a NEW item ("Working") when the cell was blank. */
   condition: Condition;
+  /** The sheet's location, or the default for a NEW item when the cell was blank. */
   location: string;
+  /**
+   * Cells that were blank. For an item that already exists the import leaves these fields as
+   * they are instead of overwriting them with the defaults above. Omitted when nothing is blank.
+   */
+  blank_fields?: ParsedBlankField[];
+  /**
+   * Set by the import dialog for rows without an ID (lib/import-match.ts): the existing item
+   * this row was paired with, or null when the row is a new item.
+   */
+  match_id?: number | null;
+}
+
+/** Location given to a NEW item whose Location cell is blank. */
+export const DEFAULT_IMPORT_LOCATION = "Media Room";
+
+/**
+ * What the Tag column says for items without any tag. The export writes it at the start of
+ * the untagged group, because a blank Tag cell means "same tag as the row above": without the
+ * marker, re-importing an export gave every untagged item the tags of the last tagged group.
+ */
+export const UNTAGGED_MARKER = "(untagged)";
+
+function isUntaggedMarker(value: string): boolean {
+  const v = value.trim().toLowerCase();
+  return v === UNTAGGED_MARKER || v === "(none)" || v === "(no tag)" || v === "(no tags)";
 }
 
 export function normalizeCondition(val: unknown): Condition {
@@ -123,7 +153,9 @@ export function generateEquipmentExcel(equipment: Equipment[]): Uint8Array {
   let lastTag: string | null = null;
 
   for (const item of sorted) {
-    const currentTag = item.tags && item.tags.length > 0 ? item.tags.join(", ") : "";
+    // Items with no tag form a group of their own, labelled with UNTAGGED_MARKER, so the
+    // "blank cell = same as the row above" rule cannot hand them another group's tags.
+    const currentTag = item.tags && item.tags.length > 0 ? item.tags.join(", ") : UNTAGGED_MARKER;
     // Only show tag on first row of tag group; subsequent rows in group have empty cell
     const displayTag = currentTag !== lastTag ? currentTag : "";
     lastTag = currentTag;
@@ -160,7 +192,9 @@ export function generateEquipmentExcel(equipment: Equipment[]): Uint8Array {
 
 /**
  * Parses an Excel file (.xlsx / .xls) buffer into equipment items (at most MAX_IMPORT_ROWS).
- * If a tag cell is empty, it inherits the nearest non-empty tag above.
+ * If a tag cell is empty, it inherits the nearest non-empty tag above; "(untagged)" ends the
+ * current tag group. Blank cells are reported in `blank_fields` so that an import never
+ * overwrites an existing item's data with a default.
  */
 export function parseEquipmentExcel(data: ArrayBuffer | Uint8Array): ParsedEquipmentItem[] {
   const wb = XLSX.read(data, { type: "array" });
@@ -182,16 +216,29 @@ export function parseEquipmentExcel(data: ArrayBuffer | Uint8Array): ParsedEquip
   let colCond = headerRow.findIndex((h) => h.includes("cond"));
   let colLoc = headerRow.findIndex((h) => h.includes("loc"));
 
-  // Fallbacks if headers not detected
-  if (colTag === -1) colTag = 0;
-  if (colId === -1) colId = 1;
-  if (colName === -1) colName = 2;
-  if (colDesc === -1) colDesc = 3;
-  if (colCond === -1) colCond = 4;
-  if (colLoc === -1) colLoc = 5;
+  // Fallbacks if a header was not detected: the template's position for that column, unless a
+  // detected header already owns that position. (A sheet with just "Name | ID" used to read the
+  // Name column as the Tag column as well, tagging every item with its own name.) A column that
+  // is still missing stays -1 and reads as blank.
+  const claimed = new Set([colTag, colId, colName, colDesc, colCond, colLoc].filter((c) => c >= 0));
+  const fallback = (detected: number, position: number): number => {
+    if (detected !== -1) return detected;
+    if (claimed.has(position)) return -1;
+    claimed.add(position);
+    return position;
+  };
+  colTag = fallback(colTag, 0);
+  colId = fallback(colId, 1);
+  colName = fallback(colName, 2);
+  colDesc = fallback(colDesc, 3);
+  colCond = fallback(colCond, 4);
+  colLoc = fallback(colLoc, 5);
 
   const parsedItems: ParsedEquipmentItem[] = [];
   let currentTag = "";
+  // True once a Tag cell said something (a tag or the untagged marker). Until then the sheet
+  // has said nothing about tags, and existing items keep theirs.
+  let tagStated = false;
   const maxRows = Math.min(rows.length, MAX_IMPORT_ROWS + 1); // header + MAX_IMPORT_ROWS data rows
 
   for (let r = 1; r < maxRows; r++) {
@@ -207,7 +254,8 @@ export function parseEquipmentExcel(data: ArrayBuffer | Uint8Array): ParsedEquip
 
     const rawTag = cellText(row[colTag]);
     if (rawTag) {
-      currentTag = rawTag.slice(0, 100);
+      currentTag = isUntaggedMarker(rawTag) ? "" : rawTag.slice(0, 100);
+      tagStated = true;
     }
 
     const rawId = cellText(row[colId]);
@@ -227,7 +275,14 @@ export function parseEquipmentExcel(data: ArrayBuffer | Uint8Array): ParsedEquip
       : [];
 
     const condition = normalizeCondition(rawCond);
-    const location = rawLoc ? rawLoc.slice(0, 200) : "Media Room";
+    const location = rawLoc ? rawLoc.slice(0, 200) : DEFAULT_IMPORT_LOCATION;
+
+    const blank: ParsedBlankField[] = [];
+    if (!name) blank.push("name");
+    if (!rawDesc) blank.push("description");
+    if (!rawCond) blank.push("condition");
+    if (!rawLoc) blank.push("location");
+    if (!tagStated) blank.push("tags");
 
     parsedItems.push({
       name: name || serialNumber,
@@ -236,6 +291,7 @@ export function parseEquipmentExcel(data: ArrayBuffer | Uint8Array): ParsedEquip
       description: rawDesc ? rawDesc.slice(0, 2000) : null,
       condition,
       location,
+      ...(blank.length > 0 ? { blank_fields: blank } : {}),
     });
   }
 

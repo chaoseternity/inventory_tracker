@@ -1,5 +1,7 @@
 name = "mediahub-website"
-main = ".open-next/worker.js"
+# custom-worker.ts wraps the generated .open-next/worker.js and adds the `scheduled` handler
+# that the cron trigger below needs (without it the daily reminder job never runs).
+main = "./custom-worker.ts"
 compatibility_date = "2024-12-18"
 compatibility_flags = ["nodejs_compat"]
 assets = { directory = ".open-next/assets" }
@@ -29,6 +31,8 @@ head_sampling_rate = 1
 invocation_logs = true
 persist = true
 
+# Daily reminder job (09:00 UTC). Needs the CRON_SECRET secret:
+#   npx wrangler secret put CRON_SECRET
 [triggers]
 crons = ["0 9 * * *"]
 

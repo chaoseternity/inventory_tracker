@@ -5,13 +5,13 @@
 // so a shared device does not expose a previous user's pages offline. The page cache is also
 // cleared on sign-out (CLEAR_USER_CACHE message from lib/sw-client.ts).
 
-const CACHE_VERSION = "v2";
+const CACHE_VERSION = "v3";
 const PAGE_CACHE = `inventory-tracker-station-pages-${CACHE_VERSION}`;
 const STATIC_CACHE = `inventory-tracker-station-static-${CACHE_VERSION}`;
 const CURRENT_CACHES = [PAGE_CACHE, STATIC_CACHE];
 
-// The only navigation that is cached for offline use.
-const OFFLINE_PAGES = ["/dashboard/nfc"];
+// The only navigations that are cached for offline use: the check-out station, old and new.
+const OFFLINE_PAGES = ["/dashboard/nfc", "/kiosk"];
 
 // Static app-shell assets precached on install (no navigations: those redirect when logged out).
 const PRECACHE_ASSETS = [

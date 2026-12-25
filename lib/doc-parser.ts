@@ -1,16 +1,24 @@
 import type JSZip from "jszip";
 
 function toBuffer(data: ArrayBuffer | Buffer | Uint8Array): Buffer {
-  if (Buffer.isBuffer(data)) return data;
+  // ArrayBuffer is ruled out first: with all three types in the union, whether
+  // `Buffer.isBuffer` narrows depended on the order TypeScript happened to check files in
+  // (it failed once Next's generated `.next/types/validator.ts` existed).
   if (data instanceof ArrayBuffer) return Buffer.from(new Uint8Array(data));
-  return Buffer.from(data);
+  return Buffer.isBuffer(data) ? data : Buffer.from(data);
 }
 
+/**
+ * A private, plain `Uint8Array` copy of the bytes, for the PDF reader. It must be a copy and
+ * must not be a Node `Buffer`: the reader refuses a Buffer outright, and it takes over
+ * (detaches) the memory it is given, which would leave the caller's bytes unusable for
+ * storing the original file afterwards.
+ */
 function toUint8Array(data: ArrayBuffer | Buffer | Uint8Array): Uint8Array {
-  if (data instanceof Uint8Array) return data;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  const buf = data as Buffer;
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (data instanceof ArrayBuffer) return new Uint8Array(data.slice(0));
+  const copy = new Uint8Array(data.byteLength);
+  copy.set(data);
+  return copy;
 }
 
 /** Maximum characters of extracted text kept per document. */

@@ -3,6 +3,9 @@ import { cache } from "react";
 import { authConfig } from "@/auth.config";
 import { upsertUser, getUserByEmail, isConfiguredDeveloperEmail } from "./db";
 import type { Role } from "./types";
+import { isAllowedSignInEmail } from "./signin-policy";
+
+export { getAllowedEmailDomains, isAllowedSignInEmail } from "./signin-policy";
 
 /** Optional domain restriction for Microsoft sign-ins (set MICROSOFT_ALLOWED_DOMAIN in env, or empty to allow all). */
 export const MICROSOFT_ALLOWED_EMAIL_DOMAIN = process.env.MICROSOFT_ALLOWED_DOMAIN || "";
@@ -24,6 +27,8 @@ const nextAuth = NextAuth({
       if (!account?.provider || !allowedProviders.includes(account.provider)) return false;
       const email = user.email?.trim().toLowerCase();
       if (!email || !user.name || !account.providerAccountId) return false;
+
+      if (!isAllowedSignInEmail(email)) return "/login?error=EmailDomain";
 
       if (account.provider === "microsoft-entra-id") {
         if (!isAllowedMicrosoftEmail(email)) return "/login?error=MicrosoftDomain";

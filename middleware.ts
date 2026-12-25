@@ -25,14 +25,29 @@ import { checkCsrf, CSRF_ERROR_MESSAGE } from "@/lib/request-security";
 
 const { auth } = NextAuth(authConfig);
 
-function tooManyRequests() {
-  return NextResponse.json(
-    { error: "Too many requests" },
-    {
-      status: 429,
-      headers: { "Retry-After": String(RATE_LIMIT_WINDOW_MS / 1000) },
-    }
-  );
+function tooManyRequests(req: { nextUrl: { pathname: string }; headers: Headers }) {
+  const retryAfter = String(RATE_LIMIT_WINDOW_MS / 1000);
+  // A person opening a page gets a readable page that retries by itself; API callers (and
+  // Next's own data requests, which then fall back to a full page load) get JSON as before.
+  const wantsPage =
+    !req.nextUrl.pathname.startsWith("/api/") &&
+    (req.headers.get("accept") ?? "").includes("text/html") &&
+    !req.headers.has("rsc");
+  if (wantsPage) {
+    return new NextResponse(
+      `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">` +
+        `<meta http-equiv="refresh" content="${retryAfter}"><title>One moment</title></head>` +
+        `<body style="font-family:system-ui,sans-serif;max-width:32rem;margin:20vh auto;padding:0 1.5rem;line-height:1.5">` +
+        `<h1 style="font-size:1.25rem">One moment</h1>` +
+        `<p>Too many requests came from your account in the last minute. This page will reload by itself in ${retryAfter} seconds.</p>` +
+        `</body></html>`,
+      {
+        status: 429,
+        headers: { "Retry-After": retryAfter, "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+      }
+    );
+  }
+  return NextResponse.json({ error: "Too many requests" }, { status: 429, headers: { "Retry-After": retryAfter } });
 }
 
 function isRateLimited(bucket: RateLimitBucket, identity: { userId?: string | null; ip: string }): boolean {
@@ -48,7 +63,7 @@ const authMiddleware = auth((req) => {
   // per client IP otherwise. ---
   const userId = isAuthenticated ? req.auth?.user?.id || req.auth?.user?.email || null : null;
   if (isRateLimited("api", { userId, ip: getClientIp(req.headers) })) {
-    return tooManyRequests();
+    return tooManyRequests(req);
   }
 
   // --- CSRF protection for state-modifying API requests ---
@@ -69,7 +84,9 @@ const authMiddleware = auth((req) => {
     if (pathname.startsWith("/api/")) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
-    const loginUrl = new URL(`/login?callbackUrl=${encodeURIComponent(pathname)}`, req.nextUrl.origin);
+    // The classic screens keep their sign-in page; the new workspace has its own.
+    const signInPath = pathname.startsWith("/dashboard") ? "/login" : "/signin";
+    const loginUrl = new URL(`${signInPath}?callbackUrl=${encodeURIComponent(pathname)}`, req.nextUrl.origin);
     return NextResponse.redirect(loginUrl);
   }
 
@@ -93,7 +110,7 @@ export default async function middleware(req: NextRequest, ctx: unknown) {
       pathname === "/api/auth/csrf" ||
       pathname === "/api/auth/providers";
     if (isRateLimited(isAuthRead ? "auth-read" : "auth", { ip: getClientIp(req.headers) })) {
-      return tooManyRequests();
+      return tooManyRequests(req);
     }
     return NextResponse.next();
   }
@@ -106,5 +123,20 @@ export const config = {
   matcher: [
     "/dashboard/:path*",
     "/api/:path*",
+    // The workspace UI (app/(workspace)). Next.js needs these as literals; the list is
+    // checked against lib/client/nav.ts by __tests__/lib/workspace-nav.test.ts.
+    "/home/:path*",
+    "/inventory/:path*",
+    "/kiosk/:path*",
+    "/scan/:path*",
+    "/reservations/:path*",
+    "/events/:path*",
+    "/map/:path*",
+    "/sops/:path*",
+    "/resources/:path*",
+    "/audit/:path*",
+    "/tags/:path*",
+    "/people/:path*",
+    "/profile/:path*",
   ],
 };

@@ -55,7 +55,7 @@ export async function PUT(
     }
     return NextResponse.json({ success: true });
   } catch (err: unknown) {
-    // e.g. demoting an ADMIN_EMAILS admin (ConfiguredAdminError) → 403 with its message.
+    // e.g. changing a DEVELOPER_EMAILS account (ConfiguredDeveloperError) → 403 with its message.
     return toErrorResponse(err, "Failed to update user role");
   }
 }

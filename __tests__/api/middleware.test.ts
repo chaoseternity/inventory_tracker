@@ -203,6 +203,36 @@ describe("middleware wiring", () => {
     expect((await middleware(new NextRequest(`${APP}/api/equipment`, { headers: ipHeaders }))).status).toBe(200);
   });
 
+  test("a person opening a page over the limit gets a page that retries, not raw JSON", async () => {
+    mockSession = { user: { id: "5", email: "e@x.y", role: "verified" } };
+    for (let i = 0; i < RATE_LIMITS.api; i++) {
+      await middleware(new NextRequest(`${APP}/api/equipment`));
+    }
+    const page = await middleware(new NextRequest(`${APP}/inventory`, { headers: { accept: "text/html,application/xhtml+xml" } }));
+    expect(page.status).toBe(429);
+    expect(page.headers.get("content-type")).toContain("text/html");
+    expect(page.headers.get("retry-after")).toBe("60");
+    expect(await page.text()).toContain('http-equiv="refresh"');
+
+    // API calls and Next's own data requests still get JSON.
+    const apiCall = await middleware(new NextRequest(`${APP}/api/equipment`, { headers: { accept: "text/html" } }));
+    expect((await apiCall.json()).error).toBe("Too many requests");
+    const rsc = await middleware(new NextRequest(`${APP}/inventory`, { headers: { accept: "text/html", rsc: "1" } }));
+    expect(rsc.headers.get("content-type")).toContain("application/json");
+  });
+
+  test("signed-out visitors go to the sign-in page of the screens they asked for", async () => {
+    const classic = await middleware(new NextRequest(`${APP}/dashboard/equipment`));
+    expect(classic.status).toBe(307);
+    expect(new URL(classic.headers.get("location")!).pathname).toBe("/login");
+
+    const workspace = await middleware(new NextRequest(`${APP}/inventory/12`));
+    expect(workspace.status).toBe(307);
+    const target = new URL(workspace.headers.get("location")!);
+    expect(target.pathname).toBe("/signin");
+    expect(target.searchParams.get("callbackUrl")).toBe("/inventory/12");
+  });
+
   test("API traffic cannot exhaust the auth bucket for the same IP", async () => {
     const ipHeaders = { "x-forwarded-for": "198.51.100.4" };
     for (let i = 0; i < RATE_LIMITS.api; i++) {

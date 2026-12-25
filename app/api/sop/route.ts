@@ -129,6 +129,10 @@ export async function POST(req: NextRequest) {
           file_name: file_name ?? null,
           file_type: file_type ?? null,
           file_size: file_size ?? null,
+          // No file came with this request, so the stored original no longer belongs to the
+          // new text: detach and delete it. Otherwise "View original" would keep serving the
+          // previous file under the new name.
+          r2_key: null,
         });
         if (!updated) {
           return NextResponse.json({ error: "Document to overwrite was not found" }, { status: 404 });
