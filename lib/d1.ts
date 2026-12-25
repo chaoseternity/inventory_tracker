@@ -99,13 +99,22 @@ export const REQUIRED_TABLES = [
   "audit_sessions",
   "audit_records",
   "storage_map_layout",
+  "ai_chat_usage",
 ] as const;
+
+/** The migration that creates a table, for the tables added after the initial schema. */
+const TABLE_MIGRATIONS: Record<string, string> = {
+  ai_chat_usage: "0011_ai_chat_usage.sql",
+};
 
 /** Indexes the code relies on for correctness (not just speed), with the migration that adds them. */
 export const REQUIRED_INDEXES: Record<string, string> = {
   idx_checkouts_one_open: "0005_integrity_fixes.sql",
   idx_reminders_unique_window: "0006_data_layer_fixes.sql",
   idx_tags_name_lower: "0006_data_layer_fixes.sql",
+  // Not an integrity index, but its presence shows nfc_cards.user_id exists (kiosk loans are
+  // recorded under the linked account only once that column is there).
+  idx_nfc_cards_user: "0010_nfc_card_user_link.sql",
 };
 
 /** WeakSet of better-sqlite3 instances that already had SCHEMA_SQL applied. */
@@ -121,7 +130,10 @@ async function probeD1Schema(d1: D1Database): Promise<void> {
     const missingTables = REQUIRED_TABLES.filter((t) => !present.has(t));
     const missingIndexes = Object.keys(REQUIRED_INDEXES).filter((i) => !present.has(i));
     if (missingTables.length > 0 || missingIndexes.length > 0) {
-      const migrations = new Set(missingIndexes.map((i) => REQUIRED_INDEXES[i]));
+      const migrations = new Set([
+        ...missingTables.map((t) => TABLE_MIGRATIONS[t]).filter(Boolean),
+        ...missingIndexes.map((i) => REQUIRED_INDEXES[i]),
+      ]);
       console.error(
         "[DB] D1 schema is out of date. " +
           (missingTables.length > 0 ? `Missing tables: ${missingTables.join(", ")}. ` : "") +
@@ -147,6 +159,16 @@ function upgradeLocalSchema(db: any): void {
     const cols = db.prepare("PRAGMA table_info(checkout_reminders)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "window_key")) {
       db.exec("ALTER TABLE checkout_reminders ADD COLUMN window_key TEXT");
+    }
+  }
+
+  const hasCards = db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nfc_cards'")
+    .get();
+  if (hasCards) {
+    const cols = db.prepare("PRAGMA table_info(nfc_cards)").all() as { name: string }[];
+    if (!cols.some((c) => c.name === "user_id")) {
+      db.exec("ALTER TABLE nfc_cards ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE SET NULL");
     }
   }
 

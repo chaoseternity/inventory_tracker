@@ -489,7 +489,8 @@ describe("NFC offline replay via /api/nfc routes", () => {
     const eqId = seedEquipment(db, "Sony FX3", "FX3-01");
     jest.spyOn(console, "error").mockImplementation(() => {});
 
-    jest.spyOn(dbModule, "getEquipmentById").mockRejectedValue(new Error("D1_ERROR: Network connection lost."));
+    // The batch paths load their items with getEquipmentByIds (one query for the whole batch).
+    jest.spyOn(dbModule, "getEquipmentByIds").mockRejectedValue(new Error("D1_ERROR: Network connection lost."));
     const co = await post(checkoutRoute, "/api/nfc/checkout", { nfc_value: "NFC-R1", equipment_ids: [eqId] });
     expect(co.status).toBe(500);
     const ret = await post(returnRoute, "/api/nfc/return", { nfc_value: "NFC-R1", equipment_ids: [eqId] });

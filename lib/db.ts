@@ -2,6 +2,8 @@ import { sql, ensureSchema, batch, stmt, rawStmt, query, type BoundStatement } f
 import { deleteSopFile, deleteResourceFile } from "./r2";
 import { isAdminRole } from "./utils";
 import { formatLongDateTime, parseDbDate, parseDueDate } from "./timezone";
+import { createImportMatcher } from "./import-match";
+import { parseEquipmentLabelId, parseNumericEquipmentId } from "./equipment-code";
 import type {
   Equipment,
   EquipmentDetail,
@@ -42,7 +44,7 @@ import type {
   StorageMapConfigCabinet,
 } from "./types";
 import { sendDeploymentInvitationEmail, sendOverdueReminderEmail } from "./email";
-import { sendClubWebhook } from "./webhook";
+import { sendClubWebhook, isClubWebhookConfigured } from "./webhook";
 
 export function getDeveloperEmails(): Set<string> {
   const raw = process.env.DEVELOPER_EMAILS ?? "";
@@ -117,12 +119,53 @@ export function applyEffectiveUserRole<T extends { email?: string | null; role: 
   return user;
 }
 
-export async function syncConfiguredDevelopers(): Promise<void> {
+/** How long one isolate trusts its last developer-role sync before repeating it. */
+const DEVELOPER_SYNC_INTERVAL_MS = 60_000;
+let lastDeveloperSync: { key: string; at: number } | null = null;
+
+/**
+ * Makes the stored `developer` role match DEVELOPER_EMAILS, in ONE statement: listed accounts
+ * are promoted, and accounts that are no longer listed are demoted to viewer (the same result
+ * applyEffectiveUserRole gives them on read). The stored role matters for SQL that counts
+ * admins, e.g. the "last remaining admin" guard.
+ *
+ * Runs at most once a minute per isolate (or at once when DEVELOPER_EMAILS changed) unless
+ * `force` is set; it used to cost one UPDATE per listed email on every user lookup.
+ */
+export async function syncConfiguredDevelopers(options?: { force?: boolean }): Promise<void> {
+  const emails = [...getDeveloperEmails()].sort();
+  const key = emails.join(",");
+  const now = Date.now();
+  if (
+    !options?.force &&
+    lastDeveloperSync &&
+    lastDeveloperSync.key === key &&
+    now - lastDeveloperSync.at < DEVELOPER_SYNC_INTERVAL_MS
+  ) {
+    return;
+  }
   try {
-    const devEmails = getDeveloperEmails();
-    for (const email of devEmails) {
-      await sql`UPDATE users SET role = 'developer' WHERE LOWER(email) = LOWER(${email}) AND role <> 'developer'`;
+    if (emails.length === 0) {
+      await sql`UPDATE users SET role = 'viewer' WHERE role = 'developer'`;
+    } else if (emails.length <= 45) {
+      const marks = emails.map(() => "?").join(", ");
+      await query(
+        `UPDATE users
+         SET role = CASE WHEN LOWER(email) IN (${marks}) THEN 'developer' ELSE 'viewer' END
+         WHERE (LOWER(email) IN (${marks}) AND role <> 'developer')
+            OR (LOWER(email) NOT IN (${marks}) AND role = 'developer')`,
+        [...emails, ...emails, ...emails]
+      );
+    } else {
+      // More addresses than fit in one statement's parameters: promote in chunks.
+      for (const part of chunk(emails, MAX_IN_PARAMS)) {
+        await query(
+          `UPDATE users SET role = 'developer' WHERE LOWER(email) IN (${part.map(() => "?").join(", ")}) AND role <> 'developer'`,
+          part
+        );
+      }
     }
+    lastDeveloperSync = { key, at: now };
   } catch {
     // Non-fatal if schema is not ready yet
   }
@@ -150,9 +193,19 @@ export async function getUserByName(name: string): Promise<User | undefined> {
   if (!trimmed) return undefined;
   await ensureSchema();
   await syncConfiguredDevelopers();
-  const { rows } = await sql<User>`SELECT id, name, email, google_id, image, role, provider, created_at FROM users WHERE LOWER(name) = LOWER(${trimmed}) LIMIT 1`;
+  const { rows } = await sql<User>`SELECT id, name, email, google_id, image, role, provider, created_at FROM users WHERE LOWER(name) = LOWER(${trimmed}) ORDER BY id ASC LIMIT 1`;
   if (!rows[0]) return undefined;
   return applyEffectiveUserRole(rows[0]);
+}
+
+/** Every account with this display name (case-insensitive). Names are not unique. */
+export async function getUsersByName(name: string): Promise<User[]> {
+  const trimmed = name.trim();
+  if (!trimmed) return [];
+  await ensureSchema();
+  await syncConfiguredDevelopers();
+  const { rows } = await sql<User>`SELECT id, name, email, google_id, image, role, provider, created_at FROM users WHERE LOWER(TRIM(name)) = LOWER(${trimmed}) ORDER BY id ASC`;
+  return rows.map(applyEffectiveUserRole);
 }
 
 export async function getUserProfileData(userId: number): Promise<UserProfileData | undefined> {
@@ -414,9 +467,9 @@ export async function getUserProfileData(userId: number): Promise<UserProfileDat
     (a, b) => new Date(b.start_time).getTime() - new Date(a.start_time).getTime()
   );
 
-  // 3. Linked NFC card: nfc_cards has no user_id column, so there is no explicit card <-> account
-  // link. Guessing by member_name would attach someone else's card, so none is reported.
-  const nfcCard: NFCCard | null = null;
+  // 3. Linked member barcode: only an explicit link (nfc_cards.user_id) counts. Guessing by
+  // member_name would attach someone else's card.
+  const nfcCard: NFCCard | null = (await getNfcCardsByUserId(userId))[0] ?? null;
 
   // 4. Stats
   const activePossessionsCount = activeEquipment.length;
@@ -441,7 +494,7 @@ export async function getUserProfileData(userId: number): Promise<UserProfileDat
 
 export async function getAllUsers(): Promise<User[]> {
   await ensureSchema();
-  await syncConfiguredDevelopers();
+  await syncConfiguredDevelopers({ force: true });
   const { rows } = await sql<User>`
     SELECT id, name, email, google_id, image, role, provider, created_at
     FROM users
@@ -514,6 +567,7 @@ export async function upsertUser(params: {
 
 export async function countAdmins(): Promise<number> {
   await ensureSchema();
+  await syncConfiguredDevelopers({ force: true });
   const { rows } = await sql<{ c: number | string }>`SELECT COUNT(*) as c FROM users WHERE role IN ('admin', 'developer')`;
   return parseInt(String(rows[0]?.c ?? "0"), 10);
 }
@@ -537,6 +591,8 @@ export async function updateUserRole(id: number, role: Role): Promise<{ success:
     throw new ConfiguredDeveloperError();
   }
   if (isAdminRole(user.role) && !isAdminRole(role)) {
+    // The guard below counts stored roles, so they must reflect DEVELOPER_EMAILS first.
+    await syncConfiguredDevelopers({ force: true });
     // Conditional UPDATE so two concurrent demotions can't remove the last two admins.
     const { rowCount } = await sql`
       UPDATE users SET role = ${role}
@@ -672,10 +728,31 @@ export async function getAllNfcCards(): Promise<NFCCard[]> {
   return rows;
 }
 
+/** True when the error means nfc_cards.user_id does not exist yet (migration 0010 not applied). */
+function isMissingCardUserColumn(err: unknown): boolean {
+  return err instanceof Error && /user_id/i.test(err.message) && /no such column|has no column/i.test(err.message);
+}
+
+/** Thrown when a member barcode cannot be linked/edited as requested (maps to 4xx). */
+export class NfcCardError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NfcCardError";
+  }
+}
+
+async function assertLinkableUser(userId: number): Promise<void> {
+  if (!Number.isInteger(userId) || userId <= 0) throw new NfcCardError("Invalid user ID.");
+  const user = await getUserById(userId);
+  if (!user) throw new NfcCardError("User not found.");
+}
+
 export async function createNfcCard(params: {
   nfc_value: string;
   member_name: string;
   notes?: string;
+  /** Account this barcode belongs to. Loans made with the barcode are then recorded under it. */
+  user_id?: number | null;
 }): Promise<NFCCard> {
   await ensureSchema();
   const val = params.nfc_value.trim();
@@ -683,6 +760,15 @@ export async function createNfcCard(params: {
   const existing = await getNfcCardByValue(val);
   if (existing) {
     throw new Error(`NFC card "${val}" already exists in the database.`);
+  }
+  if (params.user_id !== undefined && params.user_id !== null) {
+    await assertLinkableUser(params.user_id);
+    const { rows } = await sql<NFCCard>`
+      INSERT INTO nfc_cards (nfc_value, member_name, notes, user_id)
+      VALUES (${val}, ${name}, ${params.notes ?? null}, ${params.user_id})
+      RETURNING *
+    `;
+    return rows[0];
   }
   const { rows } = await sql<NFCCard>`
     INSERT INTO nfc_cards (nfc_value, member_name, notes)
@@ -692,24 +778,100 @@ export async function createNfcCard(params: {
   return rows[0];
 }
 
-export async function updateNfcCard(id: number, memberName: string, notes?: string): Promise<void> {
-  if (!Number.isInteger(id) || id <= 0) {
-    throw new Error("Invalid NFC card ID");
-  }
+export async function getNfcCardById(id: number): Promise<NFCCard | undefined> {
+  if (!Number.isInteger(id) || id <= 0) return undefined;
   await ensureSchema();
-  await sql`
-    UPDATE nfc_cards
-    SET member_name = ${memberName.trim()}, notes = ${notes ?? null}, updated_at = CURRENT_TIMESTAMP
-    WHERE id = ${id}
-  `;
+  const { rows } = await sql<NFCCard>`SELECT * FROM nfc_cards WHERE id = ${id}`;
+  return rows[0];
 }
 
-export async function deleteNfcCard(id: number): Promise<void> {
+/** The member barcode(s) linked to an account, oldest first. Empty before migration 0010. */
+export async function getNfcCardsByUserId(userId: number): Promise<NFCCard[]> {
+  if (!Number.isInteger(userId) || userId <= 0) return [];
+  await ensureSchema();
+  try {
+    const { rows } = await sql<NFCCard>`SELECT * FROM nfc_cards WHERE user_id = ${userId} ORDER BY id ASC`;
+    return rows;
+  } catch (err) {
+    if (isMissingCardUserColumn(err)) return [];
+    throw err;
+  }
+}
+
+/**
+ * Edits a member barcode. Only the fields given are changed; `user_id: null` unlinks the
+ * account. Returns the updated card, or undefined when it does not exist.
+ */
+export async function updateNfcCard(
+  id: number,
+  changes: { member_name?: string; notes?: string | null; user_id?: number | null }
+): Promise<NFCCard | undefined>;
+/** @deprecated positional form kept for existing callers. */
+export async function updateNfcCard(id: number, memberName: string, notes?: string): Promise<NFCCard | undefined>;
+export async function updateNfcCard(
+  id: number,
+  changesOrName: { member_name?: string; notes?: string | null; user_id?: number | null } | string,
+  legacyNotes?: string
+): Promise<NFCCard | undefined> {
+  if (!Number.isInteger(id) || id <= 0) {
+    throw new Error("Invalid NFC card ID");
+  }
+  const changes =
+    typeof changesOrName === "string"
+      ? { member_name: changesOrName, notes: legacyNotes ?? null }
+      : changesOrName;
+  await ensureSchema();
+  const existing = await getNfcCardById(id);
+  if (!existing) return undefined;
+
+  const name = changes.member_name === undefined ? existing.member_name : changes.member_name.trim();
+  if (!name) throw new NfcCardError("Member name is required.");
+  const notes = changes.notes === undefined ? existing.notes ?? null : changes.notes;
+
+  if (changes.user_id !== undefined) {
+    if (changes.user_id !== null) await assertLinkableUser(changes.user_id);
+    await sql`
+      UPDATE nfc_cards
+      SET member_name = ${name}, notes = ${notes}, user_id = ${changes.user_id}, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${id}
+    `;
+  } else {
+    await sql`
+      UPDATE nfc_cards
+      SET member_name = ${name}, notes = ${notes}, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${id}
+    `;
+  }
+  return getNfcCardById(id);
+}
+
+/**
+ * Deletes a member barcode. Refused while the barcode still holds equipment, because those
+ * loans could then no longer be returned at the kiosk.
+ */
+export async function deleteNfcCard(id: number): Promise<{ success: boolean; error?: string }> {
   if (!Number.isInteger(id) || id <= 0) {
     throw new Error("Invalid NFC card ID");
   }
   await ensureSchema();
-  await sql`DELETE FROM nfc_cards WHERE id = ${id}`;
+  const card = await getNfcCardById(id);
+  if (!card) return { success: false, error: "Member barcode not found." };
+  const { rowCount } = await sql`
+    DELETE FROM nfc_cards
+    WHERE id = ${id}
+      AND NOT EXISTS (
+        SELECT 1 FROM checkouts c
+        WHERE c.returned_at IS NULL
+          AND (LOWER(c.nfc_value) = LOWER(${card.nfc_value}) OR LOWER(c.nfc_id) = LOWER(${card.nfc_value}))
+      )
+  `;
+  if (rowCount === 0) {
+    return {
+      success: false,
+      error: `Cannot delete the barcode of ${card.member_name}: it still has equipment checked out. Return the equipment first.`,
+    };
+  }
+  return { success: true };
 }
 
 // ---------------------------------------------------------------------------
@@ -721,12 +883,18 @@ type EquipmentRawRow = Omit<Equipment, "tags" | "is_rehearsal"> & {
   is_rehearsal?: boolean | number | null;
 };
 
+/**
+ * Separator used when an item's tag names are aggregated into one column (ASCII unit
+ * separator, char(31) in SQL). A comma would split a tag such as "Cables, HDMI" in two.
+ */
+const TAG_LIST_SEPARATOR = "\x1f";
+
 function formatEquipmentRow(row: EquipmentRawRow): Equipment {
   let tags: string[] = [];
   if (Array.isArray(row.tags)) {
     tags = row.tags.filter(Boolean);
   } else if (typeof row.tags === "string") {
-    tags = row.tags.split(",").map((t) => t.trim()).filter(Boolean);
+    tags = row.tags.split(TAG_LIST_SEPARATOR).map((t) => t.trim()).filter(Boolean);
   }
 
   const { is_rehearsal, ...rest } = row;
@@ -771,7 +939,7 @@ const EQUIPMENT_SELECT_SQL = `
   SELECT
     e.id, e.name, e.description, e.serial_number,
     e.condition, e.location, e.status, e.created_at, e.updated_at,
-    (SELECT GROUP_CONCAT(t.name) FROM equipment_tags et JOIN tags t ON t.id = et.tag_id WHERE et.equipment_id = e.id) AS tags,
+    (SELECT GROUP_CONCAT(t.name, char(31)) FROM equipment_tags et JOIN tags t ON t.id = et.tag_id WHERE et.equipment_id = e.id) AS tags,
     c.id AS active_checkout_id,
     c.checked_out_by,
     c.checked_out_by_name,
@@ -849,6 +1017,27 @@ export async function getEquipmentById(id: number): Promise<EquipmentDetail | un
   };
 }
 
+/**
+ * The item that already carries this label code (case-insensitive, trimmed), if any. A scanned
+ * code resolves to the first item that carries it, so two items sharing a code would make one
+ * of them impossible to scan: creating or re-coding an item must check this first.
+ */
+export async function findLabelCodeOwner(
+  code: string | null | undefined,
+  excludeId?: number
+): Promise<{ id: number; name: string } | null> {
+  const clean = typeof code === "string" ? code.trim() : "";
+  if (!clean) return null;
+  await ensureSchema();
+  const { rows } = await sql<{ id: number; name: string }>`
+    SELECT id, name FROM equipment
+    WHERE LOWER(TRIM(serial_number)) = LOWER(${clean}) AND id != ${excludeId ?? 0}
+    ORDER BY id
+    LIMIT 1
+  `;
+  return rows[0] ?? null;
+}
+
 export async function createEquipment(params: {
   name: string;
   tags: string[];
@@ -883,7 +1072,7 @@ export async function createEquipment(params: {
   const results = await batch<{ id: number }>([
     stmt`
       INSERT INTO equipment (name, description, serial_number, condition, location, status)
-      VALUES (${params.name}, ${params.description ?? null}, ${params.serial_number ?? null}, ${condition}, ${params.location}, ${status})
+      VALUES (${params.name}, ${params.description ?? null}, ${params.serial_number?.trim() || null}, ${condition}, ${params.location}, ${status})
       RETURNING id
     `,
     ...tagObjs.map(
@@ -981,8 +1170,23 @@ export async function updateEquipment(
       nextStatus = "Available";
     }
 
+    // While the item is out on loan its status belongs to the loan: overwriting "Checked Out"
+    // would leave an open checkout on an item that looks available (or unavailable), and
+    // nothing could put it right. A request that only tries to force the status is refused;
+    // a condition change (e.g. reported Broken while out) is recorded and the status follows
+    // when the item is returned.
+    if (existing.active_checkout && nextStatus !== storedStatus) {
+      const conditionChanges = scalars.condition !== undefined && scalars.condition !== stored.condition;
+      if (!conditionChanges) {
+        throw new Error(
+          `Cannot change the status of "${existing.name}" while it is checked out to ${existing.active_checkout.checked_out_by_name}. Return it first.`
+        );
+      }
+    }
+
     // Single statement so a partial failure can't leave a half-updated row. The status is
-    // only changed if nobody else (e.g. a concurrent checkout/return) changed it since we read it.
+    // only changed if nobody else (e.g. a concurrent checkout/return) changed it since we read
+    // it, and never while a checkout is open (checked again here, inside the statement).
     statements.push(stmt`
       UPDATE equipment SET
         name = COALESCE(${scalars.name ?? null}, name),
@@ -990,7 +1194,11 @@ export async function updateEquipment(
         serial_number = COALESCE(${scalars.serial_number ?? null}, serial_number),
         location = COALESCE(${scalars.location ?? null}, location),
         condition = ${nextCondition},
-        status = CASE WHEN status = ${storedStatus} THEN ${nextStatus} ELSE status END,
+        status = CASE
+          WHEN EXISTS (SELECT 1 FROM checkouts oc WHERE oc.equipment_id = equipment.id AND oc.returned_at IS NULL) THEN status
+          WHEN status = ${storedStatus} THEN ${nextStatus}
+          ELSE status
+        END,
         updated_at = CURRENT_TIMESTAMP
       WHERE id = ${id}
     `);
@@ -1038,6 +1246,27 @@ export interface BatchUpsertResult {
   partial: boolean;
 }
 
+/** A spreadsheet cell that was left blank: an existing item keeps its current value for it. */
+export type ImportBlankField = "name" | "description" | "condition" | "location" | "tags";
+
+export interface BatchUpsertItem {
+  name: string;
+  serial_number?: string | null;
+  tags: string[];
+  description?: string | null;
+  condition: Condition;
+  location: string;
+  /**
+   * Fields whose cell was blank in the sheet. When the row UPDATES an existing item these
+   * fields are left untouched (a sheet with only ID + Name columns must not wipe every
+   * description, reset every condition to Working and move everything to the default
+   * location). When the row CREATES an item the values above are used as defaults.
+   */
+  blank_fields?: ImportBlankField[] | null;
+  /** Item the import dialog paired this row with (see lib/import-match.ts). */
+  match_id?: number | null;
+}
+
 const UNAVAILABLE_CONDITIONS: ReadonlySet<Condition> = new Set<Condition>(["Missing", "Broken", "Retired"]);
 
 /** SQL: equipment row `alias` has an open checkout or is in an active event (julianday-based). */
@@ -1051,24 +1280,29 @@ const EQUIPMENT_BUSY_SQL = (alias: string) => `(
 )`;
 
 /**
+ * Import rows written per database round trip. Cloudflare D1 allows a limited number of
+ * queries per request (50 on the Free plan) and a batch counts as one, so a 500-row request
+ * must not issue one query per row: 500 rows = 20 round trips at this size.
+ */
+const IMPORT_GROUP_ROWS = 25;
+
+/**
  * Imports equipment rows: matches by serial number (or by name when the row has no serial),
- * updates matches and creates the rest. Each row is written atomically (equipment row + tag
- * links in one batch); a failing row is reported in `failed` and the remaining rows continue.
+ * updates matches and creates the rest. Rows are written in groups (one transaction per
+ * group); if a group fails it is retried row by row, so one bad row is reported in `failed`
+ * and every other row is still applied.
  *
+ * - Matching follows lib/import-match.ts: several rows with the same name and no serial are
+ *   paired with DIFFERENT items of that name (extra rows become new items); they never all
+ *   update the first one.
  * - A row without a serial number never clears an item's stored serial.
+ * - Blank cells (`blank_fields`) leave an existing item's value untouched.
  * - A row that sets condition Missing/Broken/Retired on an item that is checked out or in an
  *   active event updates the condition only; the status is left alone (so the open checkout /
  *   event stays consistent) and a notice is added.
  */
 export async function batchUpsertEquipment(
-  items: {
-    name: string;
-    serial_number?: string | null;
-    tags: string[];
-    description?: string | null;
-    condition: Condition;
-    location: string;
-  }[],
+  items: BatchUpsertItem[],
   deleteMissingIds?: number[]
 ): Promise<BatchUpsertResult> {
   await ensureSchema();
@@ -1082,6 +1316,7 @@ export async function batchUpsertEquipment(
   type ExistingRow = {
     id: number;
     name: string;
+    display_name: string;
     serial_number: string | null;
     status: EquipmentStatus;
     condition: Condition;
@@ -1094,6 +1329,7 @@ export async function batchUpsertEquipment(
     SELECT
       e.id,
       LOWER(TRIM(e.name)) AS name,
+      e.name AS display_name,
       LOWER(TRIM(e.serial_number)) AS serial_number,
       e.status,
       e.condition,
@@ -1103,18 +1339,8 @@ export async function batchUpsertEquipment(
   `);
 
   const existingMap = new Map<number, ExistingRow>();
-  const existingBySerial = new Map<string, number>();
-  const existingByName = new Map<string, number>();
-
-  for (const eq of existingRows) {
-    existingMap.set(eq.id, eq);
-    if (eq.serial_number) {
-      existingBySerial.set(eq.serial_number.toLowerCase(), eq.id);
-    }
-    if (eq.name && !existingByName.has(eq.name.toLowerCase())) {
-      existingByName.set(eq.name.toLowerCase(), eq.id);
-    }
-  }
+  for (const eq of existingRows) existingMap.set(eq.id, eq);
+  const matcher = createImportMatcher(existingRows);
 
   // Validate every row's tag names, then resolve all distinct tags with a fixed number of queries.
   const itemTagNames: (string[] | Error)[] = items.map((item) => {
@@ -1150,6 +1376,55 @@ export async function batchUpsertEquipment(
       )
     );
 
+  /** One planned row: its statements, and what to record once they have committed. */
+  type Planned = {
+    index: number;
+    name: string;
+    matchedId?: number;
+    statements: BoundStatement[];
+    commit: (results: { rows: { id: number }[] }[]) => void;
+  };
+  let pending: Planned[] = [];
+  /** Existing items touched, and serials created, by rows that are planned but not yet written. */
+  const pendingIds = new Set<number>();
+  const pendingSerials = new Set<string>();
+  const ambiguousNamesNoticed = new Set<string>();
+
+  const runRow = async (p: Planned): Promise<void> => {
+    try {
+      p.commit(await batch<{ id: number }>(p.statements));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      failed.push({ kind: "item", index: p.index, id: p.matchedId, name: p.name, error: msg });
+    }
+  };
+
+  const flush = async (): Promise<void> => {
+    if (pending.length === 0) return;
+    const group = pending;
+    pending = [];
+    pendingIds.clear();
+    pendingSerials.clear();
+    if (group.length === 1) {
+      await runRow(group[0]);
+      return;
+    }
+    let results: { rows: { id: number }[] }[];
+    try {
+      results = await batch<{ id: number }>(group.flatMap((p) => p.statements));
+    } catch {
+      // The whole group rolled back because of one row: redo it row by row so only the bad
+      // row is reported and the others are still applied.
+      for (const p of group) await runRow(p);
+      return;
+    }
+    let offset = 0;
+    for (const p of group) {
+      p.commit(results.slice(offset, offset + p.statements.length));
+      offset += p.statements.length;
+    }
+  };
+
   for (let index = 0; index < items.length; index++) {
     const item = items[index];
     let matchedId: number | undefined;
@@ -1164,23 +1439,35 @@ export async function batchUpsertEquipment(
       const serialRaw = typeof item.serial_number === "string" ? item.serial_number.trim() : "";
       const cleanSerial = serialRaw.toLowerCase();
       const cleanName = item.name ? item.name.trim().toLowerCase() : "";
+      const blank = new Set<ImportBlankField>(item.blank_fields ?? []);
 
-      // 1. Match by serial_number if provided; 2. only fall back to name if NO serial was given.
-      let existingId: number | undefined;
-      if (cleanSerial) {
-        existingId = existingBySerial.get(cleanSerial);
-      } else if (cleanName) {
-        existingId = existingByName.get(cleanName);
-      }
+      // A row that refers to something an unwritten row is about to create/change has to see
+      // the result of that row first.
+      if (cleanSerial && pendingSerials.has(cleanSerial)) await flush();
+
+      const match = matcher.match({ name: item.name, serial_number: serialRaw || null, match_id: item.match_id });
+      const existingId = match.id ?? undefined;
       matchedId = existingId;
+      if (existingId !== undefined && pendingIds.has(existingId)) await flush();
 
-      if (existingId) {
+      if (match.by === "name" && match.sameNameCount > 1 && !ambiguousNamesNoticed.has(cleanName)) {
+        ambiguousNamesNoticed.add(cleanName);
+        notices.push(
+          `${match.sameNameCount} items are named "${item.name}" and the sheet gives no ID for them, so rows were paired with those items in order. Add an ID (serial number) to each to tell them apart.`
+        );
+      }
+
+      if (existingId !== undefined) {
         const current = existingMap.get(existingId);
         const currentStatus: EquipmentStatus = current ? current.status : "Available";
+        // A blank Condition cell changes neither the condition nor the status.
+        const keepCondition = blank.has("condition");
 
         // Preserve the existing status, but enforce the standard status-condition pairing.
         let nextStatus: EquipmentStatus = currentStatus;
-        if (item.condition === "Missing") {
+        if (keepCondition) {
+          nextStatus = currentStatus;
+        } else if (item.condition === "Missing") {
           nextStatus = "Unavailable (Missing)";
         } else if (item.condition === "Retired") {
           nextStatus = "Unavailable (Retired)";
@@ -1208,7 +1495,7 @@ export async function batchUpsertEquipment(
         // An item that is out (open checkout) or in an active event keeps its status; only the
         // condition is recorded. The same guard is repeated inside the UPDATE, so a checkout
         // opened after the prefetch is protected too.
-        const protectStatus = UNAVAILABLE_CONDITIONS.has(item.condition);
+        const protectStatus = !keepCondition && UNAVAILABLE_CONDITIONS.has(item.condition);
         const busy = Boolean(current?.busy);
         if (protectStatus && busy && nextStatus !== currentStatus) {
           const why = current?.has_open_checkout ? "is currently checked out" : "is in an active event";
@@ -1217,40 +1504,56 @@ export async function batchUpsertEquipment(
           );
         }
 
-        await batch([
+        const keepTags = blank.has("tags");
+        const statements: BoundStatement[] = [
           rawStmt(
             `UPDATE equipment
-             SET name = ?,
-                 description = ?,
+             SET name = CASE WHEN ? THEN name ELSE ? END,
+                 description = CASE WHEN ? THEN description ELSE ? END,
                  serial_number = COALESCE(NULLIF(TRIM(?), ''), serial_number),
-                 condition = ?,
-                 location = ?,
-                 status = CASE WHEN ? AND ${EQUIPMENT_BUSY_SQL("equipment")} THEN status ELSE ? END,
+                 condition = CASE WHEN ? THEN condition ELSE ? END,
+                 location = CASE WHEN ? THEN location ELSE ? END,
+                 status = CASE WHEN ? THEN status WHEN ? AND ${EQUIPMENT_BUSY_SQL("equipment")} THEN status ELSE ? END,
                  updated_at = CURRENT_TIMESTAMP
              WHERE id = ?`,
             [
+              blank.has("name") ? 1 : 0,
               item.name,
+              blank.has("description") ? 1 : 0,
               item.description ?? null,
               serialRaw,
+              keepCondition ? 1 : 0,
               item.condition,
+              blank.has("location") ? 1 : 0,
               item.location,
-              protectStatus,
+              keepCondition ? 1 : 0,
+              protectStatus ? 1 : 0,
               nextStatus,
               existingId,
             ]
           ),
-          stmt`DELETE FROM equipment_tags WHERE equipment_id = ${existingId}`,
-          ...tagLinkStatements("?", [existingId], tagIds),
-        ]);
+        ];
+        if (!keepTags) {
+          statements.push(stmt`DELETE FROM equipment_tags WHERE equipment_id = ${existingId}`);
+          statements.push(...tagLinkStatements("?", [existingId], tagIds));
+        }
 
-        if (current) {
-          if (!(protectStatus && busy)) current.status = nextStatus;
-          current.condition = item.condition;
-        }
-        if (cleanSerial && !existingBySerial.has(cleanSerial)) {
-          existingBySerial.set(cleanSerial, existingId);
-        }
-        updatedCount++;
+        pending.push({
+          index,
+          name: item.name,
+          matchedId: existingId,
+          statements,
+          commit: () => {
+            if (current) {
+              if (!keepCondition) {
+                if (!(protectStatus && busy)) current.status = nextStatus;
+                current.condition = item.condition;
+              }
+            }
+            updatedCount++;
+          },
+        });
+        pendingIds.add(existingId);
       } else {
         let initialStatus: EquipmentStatus = "Available";
         if (item.condition === "Missing") {
@@ -1261,60 +1564,78 @@ export async function batchUpsertEquipment(
           initialStatus = "Unavailable (Broken)";
         }
 
-        // The new id is the table's MAX(id) inside the batch (one transaction, AUTOINCREMENT).
-        const results = await batch<{ id: number }>([
-          stmt`
-            INSERT INTO equipment (name, description, serial_number, condition, location, status)
-            VALUES (${item.name}, ${item.description ?? null}, ${serialRaw || null}, ${item.condition}, ${item.location}, ${initialStatus})
-            RETURNING id
-          `,
-          ...tagLinkStatements("(SELECT MAX(id) FROM equipment)", [], tagIds),
-        ]);
-        const targetId = results[0].rows[0].id;
-        existingMap.set(targetId, {
-          id: targetId,
-          name: cleanName,
-          serial_number: cleanSerial || null,
-          status: initialStatus,
-          condition: item.condition,
-          has_open_checkout: 0,
-          busy: 0,
+        pending.push({
+          index,
+          name: item.name,
+          statements: [
+            stmt`
+              INSERT INTO equipment (name, description, serial_number, condition, location, status)
+              VALUES (${item.name}, ${item.description ?? null}, ${serialRaw || null}, ${item.condition}, ${item.location}, ${initialStatus})
+              RETURNING id
+            `,
+            // The new id is the table's MAX(id) at this point of the transaction (AUTOINCREMENT).
+            ...tagLinkStatements("(SELECT MAX(id) FROM equipment)", [], tagIds),
+          ],
+          commit: (results) => {
+            const targetId = results[0].rows[0].id;
+            existingMap.set(targetId, {
+              id: targetId,
+              name: cleanName,
+              display_name: item.name,
+              serial_number: cleanSerial || null,
+              status: initialStatus,
+              condition: item.condition,
+              has_open_checkout: 0,
+              busy: 0,
+            });
+            // Known to the matcher as already taken: a later row with the same serial updates
+            // it, a later row with the same name (and no serial) becomes another new item.
+            matcher.register({ id: targetId, name: item.name, serial_number: serialRaw || null });
+            createdCount++;
+          },
         });
-        if (cleanSerial) {
-          existingBySerial.set(cleanSerial, targetId);
-        }
-        if (cleanName && !existingByName.has(cleanName)) {
-          existingByName.set(cleanName, targetId);
-        }
-        createdCount++;
+        if (cleanSerial) pendingSerials.add(cleanSerial);
       }
+
+      if (pending.length >= IMPORT_GROUP_ROWS) await flush();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       failed.push({ kind: "item", index, id: matchedId, name: item.name, error: msg });
     }
   }
+  await flush();
+  failed.sort((a, b) => a.index - b.index);
 
   if (deleteMissingIds && deleteMissingIds.length > 0) {
+    const labelOf = (id: number) => {
+      const current = existingMap.get(id);
+      return current
+        ? `"${current.display_name}" (${current.serial_number || `ID ${current.id}`})`
+        : `Equipment ID ${id}`;
+    };
+    let delResults: Map<number, DeleteEquipmentResult> | null = null;
+    let delError: string | null = null;
+    try {
+      delResults = await deleteEquipmentMany(deleteMissingIds);
+    } catch (err) {
+      delError = err instanceof Error ? err.message : String(err);
+    }
     for (let index = 0; index < deleteMissingIds.length; index++) {
       const id = deleteMissingIds[index];
-      const current = existingMap.get(id);
-      const label = current ? `"${current.name}" (${current.serial_number || `ID ${current.id}`})` : `Equipment ID ${id}`;
-      try {
-        const delResult = await deleteEquipment(id);
-        if (delResult.success && delResult.retired) {
-          // Items with checkout/reservation/audit/event history are retired, not deleted.
-          retiredCount++;
-          if (!delResult.alreadyRetired) {
-            notices.push(`${label} has usage history, so it was retired instead of deleted.`);
-          }
-        } else if (delResult.success) {
-          deletedCount++;
-        } else {
-          failed.push({ kind: "delete", index, id, name: label, error: `Could not delete ${label}: ${delResult.error}` });
+      const label = labelOf(id);
+      const delResult = delResults?.get(id);
+      if (!delResult) {
+        failed.push({ kind: "delete", index, id, name: label, error: `Could not delete ${label}: ${delError ?? "unexpected error"}` });
+      } else if (delResult.success && delResult.retired) {
+        // Items with checkout/reservation/audit/event history are retired, not deleted.
+        retiredCount++;
+        if (!delResult.alreadyRetired) {
+          notices.push(`${label} has usage history, so it was retired instead of deleted.`);
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        failed.push({ kind: "delete", index, id, name: label, error: `Could not delete ${label}: ${msg}` });
+      } else if (delResult.success) {
+        deletedCount++;
+      } else {
+        failed.push({ kind: "delete", index, id, name: label, error: `Could not delete ${label}: ${delResult.error}` });
       }
     }
   }
@@ -1337,84 +1658,128 @@ export async function batchUpsertEquipment(
   };
 }
 
-export async function deleteEquipment(id: number): Promise<{
+export interface DeleteEquipmentResult {
   success: boolean;
   error?: string;
   /** true when the item had history and was retired instead of hard-deleted. */
   retired?: boolean;
   /** true when the (retired) item was already retired before this call. */
   alreadyRetired?: boolean;
-}> {
+}
+
+/**
+ * Deletes (or, for items with history, retires) many items with a fixed number of database
+ * round trips per 90 items, instead of several queries per item. Rules per item:
+ *  - open checkout, or allocated to an upcoming/ongoing event → refused;
+ *  - no history at all → hard-deleted;
+ *  - otherwise → retired, and its upcoming reservations are cancelled.
+ * The rules are part of the DELETE/UPDATE statements themselves, so history or a checkout
+ * created concurrently is still respected.
+ */
+export async function deleteEquipmentMany(ids: number[]): Promise<Map<number, DeleteEquipmentResult>> {
   await ensureSchema();
+  const out = new Map<number, DeleteEquipmentResult>();
+  const valid: number[] = [];
+  for (const id of new Set(ids)) {
+    if (!Number.isInteger(id) || id <= 0) out.set(id, { success: false, error: "Invalid equipment ID." });
+    else valid.push(id);
+  }
+
+  const NOT_OUT = "NOT EXISTS (SELECT 1 FROM checkouts oc WHERE oc.equipment_id = equipment.id AND oc.returned_at IS NULL)";
+  const NOT_IN_UPCOMING_EVENT = `NOT EXISTS (
+    SELECT 1 FROM event_equipment uee JOIN events uev ON uev.id = uee.event_id
+    WHERE uee.equipment_id = equipment.id AND julianday(uev.end_time) > julianday('now')
+  )`;
+
+  for (const part of chunk(valid, MAX_IN_PARAMS)) {
+    const marks = part.map(() => "?").join(", ");
+    const { rows: info } = await query<{
+      id: number;
+      condition: Condition;
+      status: EquipmentStatus;
+      has_open_checkout: number | boolean;
+      upcoming_event: string | null;
+    }>(
+      `SELECT e.id, e.condition, e.status,
+         EXISTS (SELECT 1 FROM checkouts c WHERE c.equipment_id = e.id AND c.returned_at IS NULL) AS has_open_checkout,
+         (SELECT ev.name FROM event_equipment ee JOIN events ev ON ev.id = ee.event_id
+           WHERE ee.equipment_id = e.id AND julianday(ev.end_time) > julianday('now') LIMIT 1) AS upcoming_event
+       FROM equipment e WHERE e.id IN (${marks})`,
+      part
+    );
+    const infoById = new Map(info.map((r) => [r.id, r]));
+
+    const results = await batch<{ id: number }>([
+      // Hard-delete only items with no history. Every table below cascades from equipment, so
+      // deleting an item that has been used would silently wipe its checkout / reservation /
+      // audit / handover / event records.
+      rawStmt(
+        `DELETE FROM equipment
+         WHERE id IN (${marks})
+           AND NOT EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = equipment.id)
+           AND NOT EXISTS (SELECT 1 FROM reservations WHERE equipment_id = equipment.id)
+           AND NOT EXISTS (SELECT 1 FROM audit_records WHERE equipment_id = equipment.id)
+           AND NOT EXISTS (SELECT 1 FROM handover_codes WHERE equipment_id = equipment.id)
+           AND NOT EXISTS (SELECT 1 FROM event_equipment WHERE equipment_id = equipment.id)
+         RETURNING id`,
+        part
+      ),
+      // What is left has history: retire it instead (unless it is out or booked for an event).
+      rawStmt(
+        `UPDATE equipment
+         SET condition = 'Retired', status = 'Unavailable (Retired)', updated_at = CURRENT_TIMESTAMP
+         WHERE id IN (${marks}) AND ${NOT_OUT} AND ${NOT_IN_UPCOMING_EVENT}
+         RETURNING id`,
+        part
+      ),
+      // A retired item can't be lent out, so its upcoming reservations are cancelled.
+      rawStmt(
+        `UPDATE reservations SET status = 'cancelled'
+         WHERE equipment_id IN (${marks}) AND status = 'confirmed' AND julianday(end_time) > julianday('now')
+           AND EXISTS (
+             SELECT 1 FROM equipment re
+             WHERE re.id = reservations.equipment_id AND re.condition = 'Retired' AND re.status = 'Unavailable (Retired)'
+           )`,
+        part
+      ),
+    ]);
+    const deleted = new Set(results[0].rows.map((r) => r.id));
+    const retired = new Set(results[1].rows.map((r) => r.id));
+
+    for (const id of part) {
+      const before = infoById.get(id);
+      if (deleted.has(id)) {
+        out.set(id, { success: true, retired: false });
+      } else if (retired.has(id)) {
+        out.set(id, {
+          success: true,
+          retired: true,
+          alreadyRetired: before?.condition === "Retired" && before?.status === "Unavailable (Retired)",
+        });
+      } else if (!before) {
+        out.set(id, { success: false, error: "Equipment not found." });
+      } else if (before.has_open_checkout) {
+        out.set(id, { success: false, error: "Cannot delete equipment with an active checkout." });
+      } else if (before.upcoming_event) {
+        out.set(id, {
+          success: false,
+          error: `Cannot delete equipment allocated to upcoming/ongoing event "${before.upcoming_event}".`,
+        });
+      } else {
+        // It was checked out or booked between the look-up and the delete.
+        out.set(id, { success: false, error: "Cannot delete equipment with an active checkout." });
+      }
+    }
+  }
+  return out;
+}
+
+export async function deleteEquipment(id: number): Promise<DeleteEquipmentResult> {
   if (!Number.isInteger(id) || id <= 0) {
     return { success: false, error: "Invalid equipment ID." };
   }
-  const activeCheckouts = await sql`SELECT id FROM checkouts WHERE equipment_id = ${id} AND returned_at IS NULL`;
-  if (activeCheckouts.rows.length > 0) {
-    return { success: false, error: "Cannot delete equipment with an active checkout." };
-  }
-
-  const activeEvents = await sql`
-    SELECT ee.event_id, ev.name 
-    FROM event_equipment ee 
-    JOIN events ev ON ev.id = ee.event_id 
-    WHERE ee.equipment_id = ${id} AND julianday(ev.end_time) > julianday('now')
-    LIMIT 1
-  `;
-  if (activeEvents.rows.length > 0) {
-    return { success: false, error: `Cannot delete equipment allocated to upcoming/ongoing event "${activeEvents.rows[0].name}".` };
-  }
-
-  const existing = (
-    await sql<{ id: number; condition: Condition; status: EquipmentStatus }>`
-      SELECT id, condition, status FROM equipment WHERE id = ${id}
-    `
-  ).rows[0];
-  if (!existing) {
-    return { success: false, error: "Equipment not found." };
-  }
-
-  // Hard-delete only items with no history. Every table below cascades from equipment, so
-  // deleting an item that has been used would silently wipe checkout / reservation / audit /
-  // handover / event records. The history check is part of the DELETE itself, so history
-  // created concurrently still prevents the hard delete.
-  const { rowCount } = await sql`
-    DELETE FROM equipment
-    WHERE id = ${id}
-      AND NOT EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = ${id})
-      AND NOT EXISTS (SELECT 1 FROM reservations WHERE equipment_id = ${id})
-      AND NOT EXISTS (SELECT 1 FROM audit_records WHERE equipment_id = ${id})
-      AND NOT EXISTS (SELECT 1 FROM handover_codes WHERE equipment_id = ${id})
-      AND NOT EXISTS (SELECT 1 FROM event_equipment WHERE equipment_id = ${id})
-  `;
-  if (rowCount === 1) {
-    return { success: true, retired: false };
-  }
-
-  // Has history: retire instead of deleting (condition/status coupling as in updateEquipment).
-  const alreadyRetired = existing.condition === "Retired" && existing.status === "Unavailable (Retired)";
-  const retire = await sql`
-    UPDATE equipment
-    SET condition = 'Retired', status = 'Unavailable (Retired)', updated_at = CURRENT_TIMESTAMP
-    WHERE id = ${id}
-      AND NOT EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = ${id} AND returned_at IS NULL)
-  `;
-  if (retire.rowCount === 0) {
-    const stillThere = await sql`SELECT id FROM equipment WHERE id = ${id}`;
-    return {
-      success: false,
-      error: stillThere.rows.length > 0 ? "Cannot delete equipment with an active checkout." : "Equipment not found.",
-    };
-  }
-
-  // A retired item can't be lent out, so upcoming reservations for it are cancelled
-  // (previously the hard delete removed them outright).
-  await sql`
-    UPDATE reservations SET status = 'cancelled'
-    WHERE equipment_id = ${id} AND status = 'confirmed' AND julianday(end_time) > julianday('now')
-  `;
-
-  return { success: true, retired: true, alreadyRetired };
+  const results = await deleteEquipmentMany([id]);
+  return results.get(id) ?? { success: false, error: "Equipment not found." };
 }
 
 export async function getEquipmentByTagId(tagId: number): Promise<Equipment[]> {
@@ -1511,11 +1876,71 @@ export function normalizeOccurredAt(input?: string | null): string | null {
   return effective.toISOString().replace("T", " ").slice(0, 19);
 }
 
+/** Default loan length for Equipment Checkout (kiosk) loans, which carry no due date of their own. */
+export const DEFAULT_KIOSK_LOAN_HOURS = 24;
+
+/**
+ * Due time for a kiosk loan that started at `startedAt`: KIOSK_LOAN_HOURS after it (default 24).
+ * Returns null when KIOSK_LOAN_HOURS is 0, negative or not a number, which turns the default off.
+ */
+export function kioskLoanDueAt(startedAt: Date = new Date()): string | null {
+  const raw = process.env.KIOSK_LOAN_HOURS;
+  const hours = raw === undefined || raw.trim() === "" ? DEFAULT_KIOSK_LOAN_HOURS : Number(raw);
+  if (!Number.isFinite(hours) || hours <= 0) return null;
+  return new Date(startedAt.getTime() + hours * 60 * 60 * 1000).toISOString();
+}
+
+/**
+ * Confirmed reservations held by someone other than `borrowerId` that overlap the loan period
+ * [now, dueAt] (just "now" when the loan has no due date), keyed by equipment id (earliest
+ * first). Such a reservation blocks the checkout; the reserver's own checkout (or
+ * fulfillReservation) is never blocked.
+ */
+export async function findBlockingReservations(
+  equipmentIds: number[],
+  borrowerId: number | null,
+  dueAt?: string | null
+): Promise<Map<number, Reservation>> {
+  const out = new Map<number, Reservation>();
+  const ids = [...new Set(equipmentIds)].filter((id) => Number.isInteger(id) && id > 0);
+  if (ids.length === 0) return out;
+  await ensureSchema();
+  const due = parseDueDate(dueAt ?? null);
+  const loanEnd = due && due.getTime() > Date.now() ? due.toISOString() : new Date().toISOString();
+  for (const part of chunk(ids, MAX_IN_PARAMS - 4)) {
+    const { rows } = await query<Reservation>(
+      `SELECT r.* FROM reservations r
+       WHERE r.equipment_id IN (${part.map(() => "?").join(", ")})
+         AND r.status = 'confirmed'
+         AND (? IS NULL OR r.reserved_by <> ?)
+         AND julianday(r.start_time) <= julianday(?)
+         AND julianday(r.end_time) > julianday('now')
+       ORDER BY julianday(r.start_time) DESC`,
+      [...part, borrowerId ?? null, borrowerId ?? null, loanEnd]
+    );
+    // Descending order, so the earliest reservation per item is the one left in the map.
+    for (const r of rows) out.set(r.equipment_id, r);
+  }
+  return out;
+}
+
+export async function findBlockingReservation(
+  equipmentId: number,
+  borrowerId: number | null,
+  dueAt?: string | null
+): Promise<Reservation | undefined> {
+  return (await findBlockingReservations([equipmentId], borrowerId, dueAt)).get(equipmentId);
+}
+
+export function reservationBlockMessage(equipmentName: string, r: Reservation): string {
+  return `"${equipmentName}" is already reserved by ${r.reserved_by_name} from ${formatLongDateTime(r.start_time)} to ${formatLongDateTime(r.end_time)}, so it is not available for checkout over that period.`;
+}
+
 export async function createCheckout(params: {
   equipment_id: number;
   checked_out_by: number | null;
   checked_out_by_name: string;
-  expected_return_at?: string;
+  expected_return_at?: string | null;
   notes?: string;
   checkout_location?: string;
   nfc_value?: string;
@@ -1528,8 +1953,8 @@ export async function createCheckout(params: {
   }
   const checkedOutAt = normalizeOccurredAt(params.checked_out_at);
   await ensureSchema();
-  const eqRes = await sql<{ id: number; status: EquipmentStatus }>`
-    SELECT id, status FROM equipment WHERE id = ${params.equipment_id}
+  const eqRes = await sql<{ id: number; name: string; status: EquipmentStatus }>`
+    SELECT id, name, status FROM equipment WHERE id = ${params.equipment_id}
   `;
   if (eqRes.rows.length === 0) {
     throw new Error("Equipment not found.");
@@ -1538,35 +1963,84 @@ export async function createCheckout(params: {
     throw new Error(`Equipment is not available for checkout (current status: ${eqRes.rows[0].status}).`);
   }
 
-  // Atomically claim the item: this single conditional UPDATE only succeeds for one of
-  // several concurrent checkouts, so the same item can never be checked out twice.
-  const claim = await sql`
-    UPDATE equipment SET status = 'Checked Out', updated_at = CURRENT_TIMESTAMP
-    WHERE id = ${params.equipment_id}
-      AND LOWER(status) = 'available'
-      AND NOT EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = ${params.equipment_id} AND returned_at IS NULL)
-  `;
-  if (claim.rowCount === 0) {
-    throw new Error("Equipment is already checked out.");
+  // Someone else's reservation covering the loan period blocks the checkout. A replayed
+  // offline checkout already happened at the station, so it is recorded regardless.
+  if (!checkedOutAt) {
+    const blocking = await findBlockingReservation(
+      params.equipment_id,
+      params.checked_out_by,
+      params.expected_return_at
+    );
+    if (blocking) throw new Error(reservationBlockMessage(eqRes.rows[0].name, blocking));
   }
 
+  // One transaction: the checkout row is inserted only while the item is still available and
+  // has no open checkout, and the status flips only once that row exists. Two concurrent
+  // checkouts can't both win, and the item can never be left "Checked Out" with no checkout
+  // row (or the reverse) if a statement fails.
   const val = params.nfc_value ?? params.nfc_id ?? null;
-  try {
-    const { rows } = await sql<Checkout>`
+  const results = await batch<Checkout>([
+    stmt`
       INSERT INTO checkouts (equipment_id, checked_out_by, checked_out_by_name, checked_out_at, expected_return_at, notes, checkout_location, nfc_value, nfc_id)
-      VALUES (${params.equipment_id}, ${params.checked_out_by ?? null}, ${params.checked_out_by_name}, COALESCE(${checkedOutAt}, datetime('now')), ${params.expected_return_at ?? null}, ${params.notes ?? null}, ${params.checkout_location ?? null}, ${val}, ${val})
-      RETURNING *
-    `;
-    return rows[0];
-  } catch (err) {
-    // Release the claim so the item doesn't stay stuck as "Checked Out" with no checkout row.
-    await sql`
-      UPDATE equipment SET status = 'Available', updated_at = CURRENT_TIMESTAMP
-      WHERE id = ${params.equipment_id} AND status = 'Checked Out'
+      SELECT ${params.equipment_id}, ${params.checked_out_by ?? null}, ${params.checked_out_by_name}, COALESCE(${checkedOutAt}, datetime('now')), ${params.expected_return_at ?? null}, ${params.notes ?? null}, ${params.checkout_location ?? null}, ${val}, ${val}
+      WHERE EXISTS (SELECT 1 FROM equipment WHERE id = ${params.equipment_id} AND LOWER(status) = 'available')
         AND NOT EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = ${params.equipment_id} AND returned_at IS NULL)
-    `;
-    throw err;
+      RETURNING *
+    `,
+    stmt`
+      UPDATE equipment SET status = 'Checked Out', updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${params.equipment_id}
+        AND LOWER(status) = 'available'
+        AND EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = ${params.equipment_id} AND returned_at IS NULL)
+    `,
+  ]);
+  const created = results[0].rows[0];
+  if (!created) {
+    throw new Error("Equipment is already checked out.");
   }
+  return created;
+}
+
+/** SQL: the status an item goes back to when its loan ends, from its condition. */
+const RETURNED_STATUS_SQL = `CASE condition
+  WHEN 'Retired' THEN 'Unavailable (Retired)'
+  WHEN 'Broken' THEN 'Unavailable (Broken)'
+  WHEN 'Missing' THEN 'Unavailable (Missing)'
+  ELSE 'Available'
+END`;
+
+/**
+ * Statements that close the open checkout of one item, revoke its outstanding handover codes
+ * and put the item back to its resting status. Run them in ONE batch: the first statement
+ * returns the closed checkout row (none when the item had no open checkout).
+ */
+function returnStatements(equipmentId: number, returnedAt: string | null): BoundStatement[] {
+  return [
+    // A replayed (offline) return time is never allowed to precede the checkout time.
+    stmt`
+      UPDATE checkouts
+      SET returned_at = CASE
+        WHEN julianday(COALESCE(${returnedAt}, datetime('now'))) < julianday(checked_out_at) THEN checked_out_at
+        ELSE COALESCE(${returnedAt}, datetime('now'))
+      END
+      WHERE equipment_id = ${equipmentId} AND returned_at IS NULL
+      RETURNING *
+    `,
+    // Any outstanding handover codes for a closed checkout can no longer be claimed.
+    stmt`
+      UPDATE handover_codes SET status = 'revoked'
+      WHERE equipment_id = ${equipmentId} AND status = 'active'
+        AND checkout_id IN (SELECT id FROM checkouts WHERE equipment_id = ${equipmentId} AND returned_at IS NOT NULL)
+    `,
+    // Only an item that is recorded as out goes back to its resting status; an item with no
+    // loan (or one an admin has since marked e.g. "In Repairs") is left alone.
+    rawStmt(
+      `UPDATE equipment SET status = ${RETURNED_STATUS_SQL}, updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND status = 'Checked Out'
+         AND NOT EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = ? AND returned_at IS NULL)`,
+      [equipmentId, equipmentId]
+    ),
+  ];
 }
 
 export async function returnCheckout(
@@ -1579,40 +2053,38 @@ export async function returnCheckout(
   const returnedAt = normalizeOccurredAt(options?.returned_at);
   await ensureSchema();
 
-  // Conditional UPDATE: only one concurrent return can close the open checkout.
-  // A replayed (offline) return time is never allowed to precede the checkout time.
-  const { rows } = await sql<Checkout>`
-    UPDATE checkouts
-    SET returned_at = CASE
-      WHEN julianday(COALESCE(${returnedAt}, datetime('now'))) < julianday(checked_out_at) THEN checked_out_at
-      ELSE COALESCE(${returnedAt}, datetime('now'))
-    END
-    WHERE equipment_id = ${equipment_id} AND returned_at IS NULL
-    RETURNING *
-  `;
-  if (rows.length === 0) {
+  // One transaction: closing the checkout, revoking its handover codes and releasing the item
+  // either all happen or none do. Only one concurrent return can close the open checkout.
+  const results = await batch<Checkout>(returnStatements(equipment_id, returnedAt));
+  const closed = results[0].rows[0];
+  if (!closed) {
     throw new Error("No active checkout found for this equipment.");
   }
+  return closed;
+}
 
-  // Any outstanding handover codes for the closed checkout(s) can no longer be claimed.
-  await ensureHandoverTable();
-  for (const row of rows) {
-    await sql`UPDATE handover_codes SET status = 'revoked' WHERE checkout_id = ${row.id} AND status = 'active'`;
+/**
+ * Returns several items in one transaction (one database round trip however many items).
+ * Items with no open checkout are skipped, so the result may be shorter than the input.
+ */
+export async function returnCheckouts(
+  equipmentIds: number[],
+  options?: { returned_at?: string | null }
+): Promise<Checkout[]> {
+  const ids = [...new Set(equipmentIds)];
+  for (const id of ids) {
+    if (!Number.isInteger(id) || id <= 0) throw new Error("Invalid equipment ID");
   }
-
-  const eqRes = await sql<{ condition: Condition }>`SELECT condition FROM equipment WHERE id = ${equipment_id}`;
-  const cond = eqRes.rows[0]?.condition;
-  let returnedStatus: EquipmentStatus = "Available";
-  if (cond === "Retired") {
-    returnedStatus = "Unavailable (Retired)";
-  } else if (cond === "Broken") {
-    returnedStatus = "Unavailable (Broken)";
-  } else if (cond === "Missing") {
-    returnedStatus = "Unavailable (Missing)";
+  if (ids.length === 0) return [];
+  const returnedAt = normalizeOccurredAt(options?.returned_at);
+  await ensureSchema();
+  const results = await batch<Checkout>(ids.flatMap((id) => returnStatements(id, returnedAt)));
+  const closed: Checkout[] = [];
+  for (let i = 0; i < ids.length; i++) {
+    const row = results[i * 3].rows[0];
+    if (row) closed.push(row);
   }
-
-  await sql`UPDATE equipment SET status = ${returnedStatus}, updated_at = CURRENT_TIMESTAMP WHERE id = ${equipment_id}`;
-  return rows[0];
+  return closed;
 }
 
 export async function getActiveCheckoutByEquipmentId(equipmentId: number): Promise<Checkout | undefined> {
@@ -1687,6 +2159,12 @@ export async function getNfcMemberData(nfcValue: string): Promise<NFCMemberData 
   };
 }
 
+/** When a kiosk action happened: the replayed station time, or now. */
+function kioskActionTime(occurredAt?: string | null): Date {
+  const normalized = normalizeOccurredAt(occurredAt);
+  return normalized ? new Date(`${normalized.replace(" ", "T")}Z`) : new Date();
+}
+
 export async function nfcCheckout(params: {
   equipmentId: number;
   nfcValue?: string;
@@ -1716,16 +2194,88 @@ export async function nfcCheckout(params: {
     if (existing) return existing;
   }
 
+  // The loan is recorded under the account the barcode is linked to (when it is linked), and
+  // gets a default due time, so kiosk loans show up on the member's profile and can become
+  // overdue and be reminded like any other loan.
   return await createCheckout({
     equipment_id: params.equipmentId,
-    checked_out_by: null,
+    checked_out_by: card.user_id ?? null,
     checked_out_by_name: card.member_name,
+    expected_return_at: kioskLoanDueAt(kioskActionTime(params.occurredAt)),
     notes: params.notes || "Checked out via Equipment Checkout",
     checkout_location: params.checkout_location,
     nfc_value: trimmed,
     nfc_id: trimmed,
     checked_out_at: params.occurredAt,
   });
+}
+
+/** Thrown when a kiosk batch could not be applied; nothing in the batch was saved. */
+export class KioskBatchConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "KioskBatchConflictError";
+  }
+}
+
+/**
+ * Checks out several items to one member barcode in ONE transaction: either every item is
+ * checked out or none is. Uses a fixed number of database round trips however many items
+ * there are. Callers validate availability first for precise messages; this function is the
+ * race-proof final word.
+ *
+ * Throws KioskBatchConflictError (nothing saved) when any item stopped being available.
+ */
+export async function nfcCheckoutMany(params: {
+  equipmentIds: number[];
+  card: NFCCard;
+  notes?: string;
+  checkout_location?: string;
+  occurredAt?: string | null;
+}): Promise<Checkout[]> {
+  const ids = [...new Set(params.equipmentIds)];
+  for (const id of ids) {
+    if (!Number.isInteger(id) || id <= 0) throw new Error("Invalid equipment ID");
+  }
+  if (ids.length === 0) return [];
+  await ensureSchema();
+  const checkedOutAt = normalizeOccurredAt(params.occurredAt);
+  const dueAt = kioskLoanDueAt(kioskActionTime(params.occurredAt));
+  const cardValue = params.card.nfc_value.trim();
+  const notes = params.notes || "Checked out via Equipment Checkout";
+
+  // The equipment_id sub-select yields NULL when the item is no longer available (or already
+  // has an open checkout), which violates checkouts.equipment_id NOT NULL and so rolls back
+  // the whole batch.
+  const statements: BoundStatement[] = [];
+  for (const id of ids) {
+    statements.push(stmt`
+      INSERT INTO checkouts (equipment_id, checked_out_by, checked_out_by_name, checked_out_at, expected_return_at, notes, checkout_location, nfc_value, nfc_id)
+      VALUES (
+        (SELECT e.id FROM equipment e
+          WHERE e.id = ${id} AND LOWER(e.status) = 'available'
+            AND NOT EXISTS (SELECT 1 FROM checkouts oc WHERE oc.equipment_id = e.id AND oc.returned_at IS NULL)),
+        ${params.card.user_id ?? null}, ${params.card.member_name}, COALESCE(${checkedOutAt}, datetime('now')), ${dueAt}, ${notes}, ${params.checkout_location ?? null}, ${cardValue}, ${cardValue}
+      )
+      RETURNING *
+    `);
+    statements.push(stmt`
+      UPDATE equipment SET status = 'Checked Out', updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${id} AND LOWER(status) = 'available'
+    `);
+  }
+
+  try {
+    const results = await batch<Checkout>(statements);
+    return ids.map((_, i) => results[i * 2].rows[0]);
+  } catch (err) {
+    if (err instanceof Error && /NOT NULL constraint failed|UNIQUE constraint failed/i.test(err.message)) {
+      throw new KioskBatchConflictError(
+        "One of the items is no longer available (it was taken while you were scanning). Nothing was checked out; please scan again."
+      );
+    }
+    throw err;
+  }
 }
 
 export async function nfcReturn(
@@ -1738,6 +2288,132 @@ export async function nfcReturn(
     if (existing) return existing;
   }
   return await returnCheckout(equipmentId, { returned_at: options?.occurredAt });
+}
+
+type EquipmentCodeRow = {
+  id: number;
+  name: string;
+  serial_number: string | null;
+  location: string;
+  condition: Condition;
+  status: EquipmentStatus;
+};
+
+/**
+ * The item a scanned/typed code refers to, in one query. Priority (lib/equipment-code.ts):
+ * serial number, "EQ-<id>" label, name, then a bare number as a database id.
+ */
+export async function findEquipmentRowByCode(rawCode: string): Promise<EquipmentCodeRow | undefined> {
+  const code = typeof rawCode === "string" ? rawCode.trim() : "";
+  if (!code) return undefined;
+  await ensureSchema();
+  const labelId = parseEquipmentLabelId(code);
+  const numericId = parseNumericEquipmentId(code);
+  const { rows } = await sql<EquipmentCodeRow>`
+    SELECT id, name, serial_number, location, condition, status
+    FROM equipment
+    WHERE LOWER(TRIM(serial_number)) = LOWER(${code})
+       OR id = ${labelId}
+       OR LOWER(TRIM(name)) = LOWER(${code})
+       OR id = ${numericId}
+    ORDER BY
+      CASE
+        WHEN LOWER(TRIM(serial_number)) = LOWER(${code}) THEN 0
+        WHEN id = ${labelId} THEN 1
+        WHEN LOWER(TRIM(name)) = LOWER(${code}) THEN 2
+        ELSE 3
+      END,
+      id ASC
+    LIMIT 1
+  `;
+  return rows[0];
+}
+
+/** Equipment rows (display status, open checkout summary) for a set of ids, in one query. */
+export async function getEquipmentByIds(ids: number[]): Promise<Equipment[]> {
+  const clean = [...new Set(ids)].filter((id) => Number.isInteger(id) && id > 0);
+  if (clean.length === 0) return [];
+  await ensureSchema();
+  const out: Equipment[] = [];
+  for (const part of chunk(clean, MAX_IN_PARAMS)) {
+    const { rows } = await query<EquipmentRawRow>(
+      `${EQUIPMENT_SELECT_SQL} WHERE e.id IN (${part.map(() => "?").join(", ")})`,
+      part
+    );
+    out.push(...rows.map(formatEquipmentRow));
+  }
+  return out;
+}
+
+/** The open checkout of each of the given items (items that are not out are absent). */
+export async function getOpenCheckoutsByEquipmentIds(ids: number[]): Promise<Map<number, Checkout>> {
+  const clean = [...new Set(ids)].filter((id) => Number.isInteger(id) && id > 0);
+  const map = new Map<number, Checkout>();
+  if (clean.length === 0) return map;
+  await ensureSchema();
+  for (const part of chunk(clean, MAX_IN_PARAMS)) {
+    const { rows } = await query<Checkout>(
+      `SELECT * FROM checkouts WHERE returned_at IS NULL AND equipment_id IN (${part.map(() => "?").join(", ")}) ORDER BY id ASC`,
+      part
+    );
+    for (const row of rows) map.set(row.equipment_id, row);
+  }
+  return map;
+}
+
+/**
+ * Bulk form of findReplayedNfcCheckout / findReplayedNfcReturn for a kiosk batch: one query
+ * per kind instead of one per item. Keys are equipment ids.
+ */
+export async function findReplayedNfcActions(
+  kind: "checkout" | "return",
+  equipmentIds: number[],
+  nfcValue: string,
+  occurredAt: string
+): Promise<Map<number, Checkout>> {
+  const map = new Map<number, Checkout>();
+  const occ = normalizeOccurredAt(occurredAt);
+  const val = nfcValue.trim();
+  const ids = [...new Set(equipmentIds)].filter((id) => Number.isInteger(id) && id > 0);
+  if (!occ || !val || ids.length === 0) return map;
+  await ensureSchema();
+  for (const part of chunk(ids, MAX_IN_PARAMS - 8)) {
+    const marks = part.map(() => "?").join(", ");
+    const { rows } =
+      kind === "checkout"
+        ? await query<Checkout>(
+            `SELECT * FROM checkouts
+             WHERE equipment_id IN (${marks})
+               AND returned_at IS NULL
+               AND (LOWER(nfc_value) = LOWER(?) OR LOWER(nfc_id) = LOWER(?))
+               AND ABS(julianday(checked_out_at) - julianday(?)) * 86400 <= ?
+             ORDER BY id ASC`,
+            [...part, val, val, occ, REPLAY_MATCH_TOLERANCE_SECONDS]
+          )
+        : await query<Checkout>(
+            `SELECT * FROM checkouts c
+             WHERE c.equipment_id IN (${marks})
+               AND c.returned_at IS NOT NULL
+               AND (LOWER(c.nfc_value) = LOWER(?) OR LOWER(c.nfc_id) = LOWER(?))
+               AND (
+                 julianday(c.returned_at) = julianday(CASE
+                   WHEN julianday(?) < julianday(c.checked_out_at) THEN c.checked_out_at
+                   ELSE ?
+                 END)
+                 OR (
+                   NOT EXISTS (
+                     SELECT 1 FROM checkouts o WHERE o.equipment_id = c.equipment_id AND o.returned_at IS NULL
+                   )
+                   AND ABS(julianday(c.returned_at) - julianday(?)) * 86400 <= ?
+                 )
+               )
+             ORDER BY c.id ASC`,
+            [...part, val, val, occ, occ, occ, REPLAY_MATCH_TOLERANCE_SECONDS]
+          );
+    // Ascending id order: the newest matching row per item wins, as in the single-item helpers.
+    for (const row of rows) map.set(row.equipment_id, row);
+  }
+  return map;
 }
 
 /**
@@ -1844,6 +2520,11 @@ export function normalizeTagName(name: unknown): string {
   if (!clean) throw new InvalidTagNameError("Tag name cannot be empty.");
   if (clean.length > TAG_NAME_MAX_LENGTH) {
     throw new InvalidTagNameError(`Tag name cannot exceed ${TAG_NAME_MAX_LENGTH} characters.`);
+  }
+  // A comma separates tags in the spreadsheet's Tag column, so a tag containing one could
+  // never survive an export followed by an import.
+  if (clean.includes(",")) {
+    throw new InvalidTagNameError("Tag name cannot contain a comma.");
   }
   return clean;
 }
@@ -2001,7 +2682,7 @@ async function loadAssembledEvents(eventId?: number): Promise<AppEvent[]> {
        e.id, e.name, e.description, e.serial_number,
        e.condition, e.location, e.status, e.created_at, e.updated_at,
        ee.section, ee.used_for_rehearsal,
-       (SELECT GROUP_CONCAT(t.name) FROM equipment_tags et JOIN tags t ON t.id = et.tag_id WHERE et.equipment_id = e.id) AS tags
+       (SELECT GROUP_CONCAT(t.name, char(31)) FROM equipment_tags et JOIN tags t ON t.id = et.tag_id WHERE et.equipment_id = e.id) AS tags
      FROM event_equipment ee JOIN equipment e ON e.id = ee.equipment_id
      ${where("ee.event_id")}
      ORDER BY e.name ASC, e.id ASC, ee.section ASC`,
@@ -2263,18 +2944,35 @@ export async function addDeploymentToEventSection(
   section: EventSection,
   attendingRehearsal = false,
   addedBy: number | null = null
-): Promise<{ success: boolean; token: string; error?: string }> {
+): Promise<{ success: boolean; token: string; error?: string; alreadyDeployed?: boolean }> {
   await ensureSchema();
   const token = crypto.randomUUID();
-  // Replace atomically: a failed insert must not silently remove the member's deployment.
-  await batch([
-    stmt`DELETE FROM event_deployments WHERE event_id = ${eventId} AND user_id = ${userId} AND section = ${section}`,
+  // Adding a member who is already deployed to this section must not throw their answer away:
+  // the old code deleted the row and inserted a new one, which reset a confirmed RSVP to
+  // "pending" and invalidated the link in the invitation email they had already received.
+  // Now the existing row is kept as it is (answer, link and rehearsal flag; the flag has its
+  // own action, "update_rehearsal"); a new row with a new link is created only when there
+  // was none.
+  const results = await batch<{ response_token: string | null }>([
     stmt`
       INSERT INTO event_deployments (event_id, user_id, section, attending_rehearsal, added_by, response_status, response_token)
-      VALUES (${eventId}, ${userId}, ${section}, ${attendingRehearsal}, ${addedBy}, 'pending', ${token})
+      SELECT ${eventId}, ${userId}, ${section}, ${attendingRehearsal}, ${addedBy}, 'pending', ${token}
+      WHERE NOT EXISTS (
+        SELECT 1 FROM event_deployments WHERE event_id = ${eventId} AND user_id = ${userId} AND section = ${section}
+      )
+    `,
+    stmt`
+      UPDATE event_deployments
+      SET response_token = COALESCE(response_token, ${token})
+      WHERE event_id = ${eventId} AND user_id = ${userId} AND section = ${section}
+    `,
+    stmt`
+      SELECT response_token FROM event_deployments
+      WHERE event_id = ${eventId} AND user_id = ${userId} AND section = ${section}
     `,
   ]);
-  return { success: true, token };
+  const stored = results[2].rows[0]?.response_token ?? token;
+  return { success: true, token: stored, alreadyDeployed: results[0].rowCount === 0 };
 }
 
 export interface DeploymentTokenDetails {
@@ -2987,6 +3685,16 @@ export async function getPendingReturnReminders(): Promise<PendingReturnReminder
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+/**
+ * Minimum time between two overdue reminders for the same loan. Deliberately shorter than a
+ * day: the job runs once a day, and a run that starts a few seconds earlier than yesterday's
+ * must not find "less than 24 hours since the last reminder" and skip every other day.
+ */
+const OVERDUE_MIN_GAP_MS = 20 * 60 * 60 * 1000;
+
+/** Recipient recorded for the club-channel alert about overdue loans nobody can be emailed for. */
+const CLUB_ALERT_RECIPIENT = "club-webhook";
+
 export async function processReturnReminders(options?: {
   origin?: string;
   force?: boolean;
@@ -2996,6 +3704,7 @@ export async function processReturnReminders(options?: {
   const seen = new Set<number>();
   const pending = pendingRows.filter((p) => (seen.has(p.checkout_id) ? false : (seen.add(p.checkout_id), true)));
   const nowTime = Date.now();
+  const today = new Date(nowTime).toISOString().slice(0, 10);
 
   let sentCount = 0;
   let skippedCount = 0;
@@ -3003,8 +3712,13 @@ export async function processReturnReminders(options?: {
   let noLinkedAccountCount = 0;
   const remindersResult: ReminderProcessResult["reminders"] = [];
 
-  const skip = (item: PendingReturnReminderItem, type: ReminderType, reason: string, email = item.borrower_email || "") => {
-    skippedCount++;
+  const report = (
+    item: PendingReturnReminderItem,
+    type: ReminderType,
+    status: "sent" | "skipped" | "failed",
+    reason?: string,
+    email = item.borrower_email || ""
+  ) => {
     remindersResult.push({
       checkoutId: item.checkout_id,
       equipmentId: item.equipment_id,
@@ -3012,10 +3726,26 @@ export async function processReturnReminders(options?: {
       recipientName: item.borrower_name,
       recipientEmail: email,
       type,
-      status: "skipped",
-      reason,
+      status,
+      ...(reason ? { reason } : {}),
     });
   };
+  const skip = (item: PendingReturnReminderItem, type: ReminderType, reason: string, email = item.borrower_email || "") => {
+    skippedCount++;
+    report(item, type, "skipped", reason, email);
+  };
+
+  // ---- 1. Decide what is due for whom (no database writes yet) -------------------------
+  type Candidate = {
+    item: PendingReturnReminderItem;
+    type: ReminderType;
+    windowKey: string;
+    recipient: string;
+    /** No account to email: goes into the one club-channel alert instead. */
+    toClub: boolean;
+  };
+  const candidates: Candidate[] = [];
+  const clubAlertsEnabled = isClubWebhookConfigured();
 
   for (const item of pending) {
     const expected = parseDueDate(item.expected_return_at);
@@ -3030,12 +3760,13 @@ export async function processReturnReminders(options?: {
     let windowKey: string;
 
     if (diffMs < 0) {
-      // Past due date => OVERDUE, at most once per 24 hours (one window per overdue day).
+      // Past due date => OVERDUE, at most once per calendar day (UTC) and never twice within
+      // OVERDUE_MIN_GAP_MS.
       reminderType = "overdue";
-      windowKey = `overdue:${item.expected_return_at}:${Math.floor(-diffMs / DAY_MS)}`;
+      windowKey = `overdue:${item.expected_return_at}:${today}`;
       if (!options?.force && item.last_overdue_sent) {
         const lastSentTime = parseDbDate(item.last_overdue_sent)?.getTime() ?? NaN;
-        if (!isNaN(lastSentTime) && nowTime - lastSentTime < DAY_MS) {
+        if (!isNaN(lastSentTime) && nowTime - lastSentTime < OVERDUE_MIN_GAP_MS) {
           skip(item, "overdue", "Overdue reminder already sent in last 24 hours");
           continue;
         }
@@ -3058,7 +3789,9 @@ export async function processReturnReminders(options?: {
 
     if (!item.borrower_email) {
       if (item.checked_out_by === null) {
-        // Not attributed to any account (NFC station or a guest name): never guess by name.
+        // Not attributed to any account (unlinked member barcode or a guest name): never guess
+        // an address by name. Overdue ones are reported to the club channel instead, so they
+        // are not simply forgotten.
         noLinkedAccountCount++;
         skip(
           item,
@@ -3068,38 +3801,73 @@ export async function processReturnReminders(options?: {
             : `No email address found: checkout by "${item.checked_out_by_name}" has no linked account`,
           ""
         );
+        if (reminderType === "overdue" && clubAlertsEnabled) {
+          candidates.push({ item, type: reminderType, windowKey, recipient: CLUB_ALERT_RECIPIENT, toClub: true });
+        }
       } else {
         skip(item, reminderType, `No email address found for borrower "${item.borrower_name}"`, "");
       }
       continue;
     }
 
-    // Claim the (checkout, type, window) slot first so a concurrent run can't send it too.
-    let claim: CheckoutReminder | null;
+    candidates.push({ item, type: reminderType, windowKey, recipient: item.borrower_email, toClub: false });
+  }
+
+  // ---- 2. Claim every (checkout, type, window) slot up front, in batches ----------------
+  // One round trip per 50 loans instead of one per loan (the job has to fit in D1's per-request
+  // query allowance). A slot that a concurrent run already claimed comes back empty.
+  const claims: (CheckoutReminder | null | Error)[] = [];
+  for (const part of chunk(candidates, 50)) {
     try {
-      claim = await claimCheckoutReminder(item.checkout_id, reminderType, item.borrower_email, windowKey);
-    } catch (err) {
+      const results = await batch<CheckoutReminder>(
+        part.map(
+          (c) => stmt`
+            INSERT INTO checkout_reminders (checkout_id, reminder_type, sent_to_email, window_key)
+            VALUES (${c.item.checkout_id}, ${c.type}, ${c.recipient.trim().toLowerCase()}, ${c.windowKey})
+            ON CONFLICT DO NOTHING
+            RETURNING *
+          `
+        )
+      );
+      for (const r of results) claims.push(r.rows[0] ?? null);
+    } catch {
+      // Batch failed (e.g. migration 0006 missing): claim one by one so each gets its own result.
+      for (const c of part) {
+        try {
+          claims.push(await claimCheckoutReminder(c.item.checkout_id, c.type, c.recipient, c.windowKey));
+        } catch (err) {
+          claims.push(err instanceof Error ? err : new Error("Could not record reminder"));
+        }
+      }
+    }
+  }
+
+  // ---- 3. Send -------------------------------------------------------------------------
+  const releaseIds: number[] = [];
+  const clubItems: { candidate: Candidate; claimId: number }[] = [];
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    const claim = claims[i];
+    const { item } = c;
+
+    if (c.toClub) {
+      if (claim && !(claim instanceof Error)) clubItems.push({ candidate: c, claimId: claim.id });
+      continue;
+    }
+    if (claim instanceof Error) {
       errorCount++;
-      remindersResult.push({
-        checkoutId: item.checkout_id,
-        equipmentId: item.equipment_id,
-        equipmentName: item.equipment_name,
-        recipientName: item.borrower_name,
-        recipientEmail: item.borrower_email,
-        type: reminderType,
-        status: "failed",
-        reason: err instanceof Error ? err.message : "Could not record reminder",
-      });
+      report(item, c.type, "failed", claim.message || "Could not record reminder", c.recipient);
       continue;
     }
     if (!claim) {
-      skip(item, reminderType, "Reminder for this window was already sent by another run");
+      skip(item, c.type, "Reminder for this window was already sent by another run", c.recipient);
       continue;
     }
 
     try {
       const emailRes = await sendOverdueReminderEmail({
-        toEmail: item.borrower_email,
+        toEmail: c.recipient,
         recipientName: item.borrower_name,
         equipmentId: item.equipment_id,
         equipmentName: item.equipment_name,
@@ -3108,49 +3876,53 @@ export async function processReturnReminders(options?: {
         checkedOutAt: item.checked_out_at,
         expectedReturnAt: item.expected_return_at,
         notes: item.notes,
-        isOverdue: reminderType === "overdue",
+        isOverdue: c.type === "overdue",
         origin: options?.origin,
       });
 
       if (emailRes.success) {
         sentCount++;
-        remindersResult.push({
-          checkoutId: item.checkout_id,
-          equipmentId: item.equipment_id,
-          equipmentName: item.equipment_name,
-          recipientName: item.borrower_name,
-          recipientEmail: item.borrower_email,
-          type: reminderType,
-          status: "sent",
-        });
+        report(item, c.type, "sent", undefined, c.recipient);
       } else {
-        await releaseCheckoutReminder(claim.id).catch(() => undefined);
+        releaseIds.push(claim.id);
         errorCount++;
-        remindersResult.push({
-          checkoutId: item.checkout_id,
-          equipmentId: item.equipment_id,
-          equipmentName: item.equipment_name,
-          recipientName: item.borrower_name,
-          recipientEmail: item.borrower_email,
-          type: reminderType,
-          status: "failed",
-          reason: emailRes.error || "Email transport failure",
-        });
+        report(item, c.type, "failed", emailRes.error || "Email transport failure", c.recipient);
       }
     } catch (err: unknown) {
-      await releaseCheckoutReminder(claim.id).catch(() => undefined);
+      releaseIds.push(claim.id);
       errorCount++;
-      remindersResult.push({
-        checkoutId: item.checkout_id,
-        equipmentId: item.equipment_id,
-        equipmentName: item.equipment_name,
-        recipientName: item.borrower_name,
-        recipientEmail: item.borrower_email,
-        type: reminderType,
-        status: "failed",
-        reason: err instanceof Error ? err.message : "Unexpected reminder dispatch error",
-      });
+      report(item, c.type, "failed", err instanceof Error ? err.message : "Unexpected reminder dispatch error", c.recipient);
     }
+  }
+
+  // ---- 4. One club-channel alert for overdue loans that have nobody to email -------------
+  let clubAlerted = 0;
+  if (clubItems.length > 0) {
+    const lines = clubItems.slice(0, 20).map(({ candidate: { item } }) => {
+      const serial = item.equipment_serial_number ? ` (${item.equipment_serial_number})` : "";
+      return `• **${item.equipment_name}**${serial}: ${item.checked_out_by_name}, due ${formatLongDateTime(item.expected_return_at)}`;
+    });
+    if (clubItems.length > 20) lines.push(`…and ${clubItems.length - 20} more.`);
+    const res = await sendClubWebhook({
+      event: "reminder.overdue",
+      title: `⏰ ${clubItems.length} overdue loan${clubItems.length === 1 ? "" : "s"} with no account to email`,
+      description:
+        `These items are overdue and were borrowed with a member barcode or name that is not linked to an account, so no reminder email could be sent:\n` +
+        lines.join("\n"),
+    });
+    if (res.success) {
+      clubAlerted = clubItems.length;
+    } else {
+      // Not delivered: free the slots so the next run tries again.
+      releaseIds.push(...clubItems.map((c) => c.claimId));
+    }
+  }
+
+  // ---- 5. Free the slots of reminders that could not be delivered, so a later run retries -
+  for (const part of chunk(releaseIds, MAX_IN_PARAMS)) {
+    await query(`DELETE FROM checkout_reminders WHERE id IN (${part.map(() => "?").join(", ")})`, part).catch(
+      () => undefined
+    );
   }
 
   return {
@@ -3159,6 +3931,7 @@ export async function processReturnReminders(options?: {
     skipped: skippedCount,
     errors: errorCount,
     noLinkedAccount: noLinkedAccountCount,
+    clubAlerted,
     reminders: remindersResult,
   };
 }
@@ -3521,26 +4294,58 @@ export async function fulfillReservation(
     return { success: false, error: `Reservation is already ${res.status}.` };
   }
 
-  // Claim the reservation first so two concurrent fulfils can't both create a checkout.
-  const transition = await sql`UPDATE reservations SET status = 'fulfilled' WHERE id = ${id} AND status = 'confirmed'`;
-  if (transition.rowCount !== 1) {
-    return { success: false, error: "Reservation is no longer confirmed." };
+  const eq = (
+    await sql<{ status: EquipmentStatus }>`SELECT status FROM equipment WHERE id = ${res.equipment_id}`
+  ).rows[0];
+  if (!eq) return { success: false, error: "Equipment not found." };
+  if (eq.status?.toLowerCase() !== "available") {
+    return { success: false, error: `Equipment is not available for checkout (current status: ${eq.status}).` };
   }
 
+  // One transaction: the checkout is opened only while the reservation is still confirmed and
+  // the item is free; the reservation becomes "fulfilled" and the item "Checked Out" only once
+  // that checkout exists. Two concurrent fulfils can't both win, and a failure can't leave a
+  // fulfilled reservation with no checkout behind it.
+  const notes = res.notes ? `[Fulfilled Reservation #${id}] ${res.notes}` : `Fulfilled Reservation #${id}`;
+  let results;
   try {
-    const checkout = await createCheckout({
-      equipment_id: res.equipment_id,
-      checked_out_by: res.reserved_by,
-      checked_out_by_name: res.reserved_by_name,
-      expected_return_at: res.end_time,
-      notes: res.notes ? `[Fulfilled Reservation #${id}] ${res.notes}` : `Fulfilled Reservation #${id}`,
-    });
-    return { success: true, checkout };
+    results = await batch<Checkout>([
+      stmt`
+        INSERT INTO checkouts (equipment_id, checked_out_by, checked_out_by_name, expected_return_at, notes)
+        SELECT ${res.equipment_id}, ${res.reserved_by}, ${res.reserved_by_name}, ${res.end_time}, ${notes}
+        WHERE EXISTS (SELECT 1 FROM reservations WHERE id = ${id} AND status = 'confirmed')
+          AND EXISTS (SELECT 1 FROM equipment WHERE id = ${res.equipment_id} AND LOWER(status) = 'available')
+          AND NOT EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = ${res.equipment_id} AND returned_at IS NULL)
+        RETURNING *
+      `,
+      stmt`
+        UPDATE reservations SET status = 'fulfilled'
+        WHERE id = ${id} AND status = 'confirmed'
+          AND EXISTS (
+            SELECT 1 FROM checkouts
+            WHERE equipment_id = ${res.equipment_id} AND returned_at IS NULL
+              AND checked_out_by = ${res.reserved_by} AND notes = ${notes}
+          )
+      `,
+      stmt`
+        UPDATE equipment SET status = 'Checked Out', updated_at = CURRENT_TIMESTAMP
+        WHERE id = ${res.equipment_id} AND LOWER(status) = 'available'
+          AND EXISTS (SELECT 1 FROM checkouts WHERE equipment_id = ${res.equipment_id} AND returned_at IS NULL)
+      `,
+    ]);
   } catch (err) {
-    // Checkout failed: put the reservation back so it can be fulfilled later.
-    await sql`UPDATE reservations SET status = 'confirmed' WHERE id = ${id} AND status = 'fulfilled'`;
     return { success: false, error: err instanceof Error ? err.message : "Failed to convert reservation to checkout." };
   }
+
+  const checkout = results[0].rows[0];
+  if (!checkout) {
+    const now = await getReservationById(id);
+    if (now && now.status !== "confirmed") {
+      return { success: false, error: "Reservation is no longer confirmed." };
+    }
+    return { success: false, error: "Equipment is already checked out." };
+  }
+  return { success: true, checkout };
 }
 
 // ---------------------------------------------------------------------------
@@ -3714,60 +4519,81 @@ export async function claimHandoverCode(params: {
     return { success: false, error: ineligible };
   }
 
-  // 1. Atomically consume the code. Only one concurrent claim can win this UPDATE, and
-  //    once claimed the code can never be used again.
-  const claim = await sql`
-    UPDATE handover_codes
-    SET status = 'claimed',
-        claimed_by = ${params.claimed_by_id},
-        claimed_at = datetime('now')
-    WHERE id = ${handover.id}
-      AND status = 'active'
-      AND julianday(expires_at) > julianday('now')
-  `;
-  if (claim.rowCount === 0) {
-    return { success: false, error: "Handover code is no longer valid." };
-  }
-
-  // 2. Close the old checkout with a transfer note (only if it is still open).
-  const closed = await sql`
-    UPDATE checkouts
-    SET returned_at = datetime('now'),
-        notes = COALESCE(notes || ' | ', '') || 'Handed over to ' || ${params.claimed_by_name}
-    WHERE id = ${handover.checkout_id} AND returned_at IS NULL
-  `;
-  if (closed.rowCount === 0) {
-    await sql`UPDATE handover_codes SET status = 'revoked' WHERE id = ${handover.id}`;
-    return { success: false, error: "This loan has already ended, so the handover code is no longer valid." };
-  }
-
-  // 3. Cancel any other outstanding codes for the loan that was just handed over.
-  await sql`UPDATE handover_codes SET status = 'revoked' WHERE checkout_id = ${handover.checkout_id} AND status = 'active'`;
-
-  // 4. Open new checkout for recipient
+  // One transaction: the code is consumed, the old loan closed and the recipient's loan
+  // opened together or not at all. Each step is conditional on the one before it, so a code
+  // can be used once, only one concurrent claim wins, and a failure can't leave the item
+  // "Checked Out" with no open loan (or a consumed code with nothing handed over).
+  const claimedAt = new Date().toISOString();
   const expectedReturn = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
   const notesText = params.notes
     ? `[Handover from ${handover.from_user_name || "previous borrower"}] ${params.notes}`
     : `Handover from ${handover.from_user_name || "previous borrower"}`;
+  // True only for the claim made by THIS call (claimed_at is set by the first statement).
+  const wonSql = `EXISTS (
+    SELECT 1 FROM handover_codes wh
+    WHERE wh.id = ? AND wh.status = 'claimed' AND wh.claimed_by = ? AND wh.claimed_at = ?
+  )`;
+  const wonValues = [handover.id, params.claimed_by_id, claimedAt];
 
-  let newCheckout: Checkout;
-  try {
-    const { rows } = await sql<Checkout>`
-      INSERT INTO checkouts (equipment_id, checked_out_by, checked_out_by_name, expected_return_at, notes, checkout_location)
-      VALUES (${handover.equipment_id}, ${params.claimed_by_id}, ${params.claimed_by_name}, ${expectedReturn}, ${notesText}, 'Direct Handover')
-      RETURNING *
-    `;
-    newCheckout = rows[0];
-  } catch (err) {
-    // Couldn't open the recipient's loan: give the item back to the original borrower so it
-    // isn't left "Checked Out" with no open checkout. The code stays consumed.
-    await sql`UPDATE checkouts SET returned_at = NULL, notes = ${oldCheckout.notes ?? null} WHERE id = ${handover.checkout_id}`;
-    await sql`UPDATE handover_codes SET status = 'revoked' WHERE id = ${handover.id}`;
-    throw err;
+  const results = await batch<Checkout>([
+    // 1. Consume the code (only while it is active, unexpired and its loan is still open).
+    stmt`
+      UPDATE handover_codes
+      SET status = 'claimed', claimed_by = ${params.claimed_by_id}, claimed_at = ${claimedAt}
+      WHERE id = ${handover.id}
+        AND status = 'active'
+        AND julianday(expires_at) > julianday('now')
+        AND EXISTS (SELECT 1 FROM checkouts WHERE id = ${handover.checkout_id} AND returned_at IS NULL)
+    `,
+    // 2. Close the old loan with a transfer note.
+    rawStmt(
+      `UPDATE checkouts
+       SET returned_at = datetime('now'),
+           notes = COALESCE(notes || ' | ', '') || 'Handed over to ' || ?
+       WHERE id = ? AND returned_at IS NULL AND ${wonSql}`,
+      [params.claimed_by_name, handover.checkout_id, ...wonValues]
+    ),
+    // 3. Cancel any other outstanding codes for the loan that was just handed over.
+    rawStmt(
+      `UPDATE handover_codes SET status = 'revoked'
+       WHERE checkout_id = ? AND status = 'active' AND ${wonSql}`,
+      [handover.checkout_id, ...wonValues]
+    ),
+    // 4. Open the recipient's loan.
+    rawStmt(
+      `INSERT INTO checkouts (equipment_id, checked_out_by, checked_out_by_name, expected_return_at, notes, checkout_location)
+       SELECT ?, ?, ?, ?, ?, 'Direct Handover'
+       WHERE ${wonSql}
+         AND NOT EXISTS (SELECT 1 FROM checkouts oc WHERE oc.equipment_id = ? AND oc.returned_at IS NULL)
+       RETURNING *`,
+      [
+        handover.equipment_id,
+        params.claimed_by_id,
+        params.claimed_by_name,
+        expectedReturn,
+        notesText,
+        ...wonValues,
+        handover.equipment_id,
+      ]
+    ),
+    // 5. The item stays out on loan, now to the recipient.
+    rawStmt(
+      `UPDATE equipment SET status = 'Checked Out', updated_at = CURRENT_TIMESTAMP
+       WHERE id = ? AND ${wonSql}
+         AND EXISTS (SELECT 1 FROM checkouts oc WHERE oc.equipment_id = ? AND oc.returned_at IS NULL)`,
+      [handover.equipment_id, ...wonValues, handover.equipment_id]
+    ),
+  ]);
+
+  const newCheckout = results[3].rows[0];
+  if (!newCheckout) {
+    const loan = (await sql<Checkout>`SELECT * FROM checkouts WHERE id = ${handover.checkout_id}`).rows[0];
+    if (!loan || loan.returned_at) {
+      await sql`UPDATE handover_codes SET status = 'revoked' WHERE id = ${handover.id} AND status = 'active'`;
+      return { success: false, error: "This loan has already ended, so the handover code is no longer valid." };
+    }
+    return { success: false, error: "Handover code is no longer valid." };
   }
-  // The item stays out on loan, now to the recipient.
-  await sql`UPDATE equipment SET status = 'Checked Out', updated_at = CURRENT_TIMESTAMP WHERE id = ${handover.equipment_id}`;
-
 
   // 5. Send club webhook alert
   await sendClubWebhook({
@@ -3798,37 +4624,55 @@ export async function startAuditSession(params: {
   name: string;
   started_by: number;
   notes?: string | null;
+  /**
+   * Cancel the audit that is in progress and start over. Without this, starting an audit while
+   * one is running is refused, so one admin can't silently throw away another's scans.
+   */
+  replaceExisting?: boolean;
 }): Promise<AuditSession> {
   await ensureAuditTables();
 
-  // Cancel any existing in_progress audit session to prevent overlap
-  await sql`UPDATE audit_sessions SET status = 'cancelled' WHERE status = 'in_progress'`;
-
   // Keep the starter's name on the session so it survives the user being deleted.
   const starter = await getUserById(params.started_by);
+
+  if (params.replaceExisting) {
+    await sql`UPDATE audit_sessions SET status = 'cancelled' WHERE status = 'in_progress'`;
+  }
+
+  // The "nothing in progress" check is part of the INSERT, so two admins pressing Start at the
+  // same moment can't both get a session.
   const { rows } = await sql<AuditSession>`
     INSERT INTO audit_sessions (name, started_by, started_by_name, status, notes)
-    VALUES (${params.name}, ${params.started_by}, ${starter?.name ?? null}, 'in_progress', ${params.notes ?? null})
+    SELECT ${params.name}, ${params.started_by}, ${starter?.name ?? null}, 'in_progress', ${params.notes ?? null}
+    WHERE NOT EXISTS (SELECT 1 FROM audit_sessions WHERE status = 'in_progress')
     RETURNING *
   `;
   const session = rows[0];
+  if (!session) {
+    const active = await getActiveAuditSession();
+    const who = active?.started_by_name ? `, started by ${active.started_by_name}` : "";
+    throw new Error(
+      `An inventory audit is already in progress ("${active?.name ?? "unnamed"}"${who}). Complete it before starting a new one.`
+    );
+  }
 
-  await sql`
-    INSERT INTO audit_records (session_id, equipment_id, status)
-    SELECT ${session.id}, id, 'missing' FROM equipment
-    WHERE condition != 'Retired' AND status != 'Unavailable (Retired)'
-    ON CONFLICT DO NOTHING
-  `;
-
-  await recountAuditSession(session.id);
+  // Snapshot the catalogue and set the counters in one transaction.
+  await batch([
+    stmt`
+      INSERT INTO audit_records (session_id, equipment_id, status)
+      SELECT ${session.id}, id, 'missing' FROM equipment
+      WHERE condition != 'Retired' AND status != 'Unavailable (Retired)'
+      ON CONFLICT DO NOTHING
+    `,
+    recountAuditStatement(session.id),
+  ]);
   const updated = (await sql<AuditSession>`SELECT * FROM audit_sessions WHERE id = ${session.id}`).rows[0];
 
   return updated ?? session;
 }
 
-/** Recomputes a session's counters from its audit_records in one statement (race-safe). */
-async function recountAuditSession(sessionId: number): Promise<void> {
-  await sql`
+function recountAuditStatement(sessionId: number): BoundStatement {
+  return stmt`
     UPDATE audit_sessions
     SET
       total_items = (SELECT COUNT(*) FROM audit_records WHERE session_id = ${sessionId}),
@@ -3836,6 +4680,25 @@ async function recountAuditSession(sessionId: number): Promise<void> {
       missing_count = (SELECT COUNT(*) FROM audit_records WHERE session_id = ${sessionId} AND status = 'missing')
     WHERE id = ${sessionId}
   `;
+}
+
+/** Recomputes a session's counters from its audit_records in one statement (race-safe). */
+async function recountAuditSession(sessionId: number): Promise<void> {
+  await batch([recountAuditStatement(sessionId)]);
+}
+
+/** Past and current audits, newest first (for the audit history list). Read-only. */
+export async function getAuditSessions(limit = 200): Promise<AuditSession[]> {
+  await ensureAuditTables();
+  const capped = Math.max(1, Math.min(500, Math.floor(limit) || 200));
+  const { rows } = await sql<AuditSession>`
+    SELECT a.*, COALESCE(u.name, a.started_by_name) AS started_by_name
+    FROM audit_sessions a
+    LEFT JOIN users u ON u.id = a.started_by
+    ORDER BY a.started_at DESC, a.id DESC
+    LIMIT ${capped}
+  `;
+  return rows;
 }
 
 export async function getActiveAuditSession(): Promise<AuditSession | null> {
@@ -3876,19 +4739,10 @@ export async function recordAuditScan(params: {
     return { success: false, error: `Audit session is ${sessionCheck.rows[0].status}; scans are no longer accepted.` };
   }
 
-  let eq: { id: number; name: string; serial_number: string | null; location: string; condition: Condition; status: EquipmentStatus } | undefined;
-  if (/^\d+$/.test(rawId)) {
-    const detail = await getEquipmentById(Number(rawId));
-    if (detail) eq = detail;
-  }
-  if (!eq) {
-    const bySerial = await sql<{ id: number; name: string; serial_number: string | null; location: string; condition: Condition; status: EquipmentStatus }>`SELECT id, name, serial_number, location, condition, status FROM equipment WHERE LOWER(serial_number) = LOWER(${rawId}) LIMIT 1`;
-    eq = bySerial.rows[0];
-  }
-  if (!eq) {
-    const byName = await sql<{ id: number; name: string; serial_number: string | null; location: string; condition: Condition; status: EquipmentStatus }>`SELECT id, name, serial_number, location, condition, status FROM equipment WHERE LOWER(name) = LOWER(${rawId}) LIMIT 1`;
-    eq = byName.rows[0];
-  }
+  // Same priority as everywhere else a code is resolved (lib/equipment-code.ts): serial,
+  // then the printed "EQ-<id>" label, then name, and a bare number as a database id last, so
+  // an item whose serial or name is "12" is never mistaken for item #12.
+  const eq = await findEquipmentRowByCode(rawId);
   if (!eq) {
     return { success: false, error: `Equipment "${rawId}" not found in inventory.` };
   }
@@ -3963,34 +4817,40 @@ export async function completeAuditSession(
     return { success: false, error: `Audit session is already ${session.status}.` };
   }
 
-  // Atomic transition: only one of several concurrent completes can win, so the
-  // "mark missing" side effects below are applied at most once.
-  await recountAuditSession(sessionId);
+  // One transaction: recount, complete the session (only one of several concurrent completes
+  // can win) and, if asked, mark what was not found as Missing. The marking is one statement
+  // for the whole catalogue (not a query per item) and applies only if THIS call completed
+  // the session.
   const nowStr = new Date().toISOString();
-  const transition = await sql`
-    UPDATE audit_sessions
-    SET status = 'completed', completed_at = ${nowStr}
-    WHERE id = ${sessionId} AND status = 'in_progress'
-  `;
-  if (transition.rowCount !== 1) {
-    return { success: false, error: "Audit session is no longer in progress." };
-  }
-
+  const statements: BoundStatement[] = [
+    recountAuditStatement(sessionId),
+    stmt`
+      UPDATE audit_sessions
+      SET status = 'completed', completed_at = ${nowStr}
+      WHERE id = ${sessionId} AND status = 'in_progress'
+      RETURNING id
+    `,
+  ];
   if (options?.markMissingAsCatalogMissing) {
-    // Items that are currently checked out are accounted for, so they are not marked missing.
-    const missingItems = await sql<{ equipment_id: number }>`
-      SELECT ar.equipment_id FROM audit_records ar
-      WHERE ar.session_id = ${sessionId} AND ar.status = 'missing'
-        AND NOT EXISTS (
-          SELECT 1 FROM checkouts c WHERE c.equipment_id = ar.equipment_id AND c.returned_at IS NULL
-        )
-    `;
-    for (const item of missingItems.rows) {
-      await updateEquipment(item.equipment_id, {
-        condition: "Missing",
-        status: "Unavailable (Missing)",
-      });
-    }
+    // "Not scanned" only means "lost" for an item that should have been on the shelf. Items
+    // that are accounted for elsewhere are left alone: out on loan, in an event that is
+    // running, away for repairs, or already written off.
+    statements.push(
+      rawStmt(
+        `UPDATE equipment
+         SET condition = 'Missing', status = 'Unavailable (Missing)', updated_at = CURRENT_TIMESTAMP
+         WHERE id IN (SELECT ar.equipment_id FROM audit_records ar WHERE ar.session_id = ? AND ar.status = 'missing')
+           AND EXISTS (SELECT 1 FROM audit_sessions s WHERE s.id = ? AND s.status = 'completed' AND s.completed_at = ?)
+           AND NOT ${EQUIPMENT_BUSY_SQL("equipment")}
+           AND status NOT IN ('Unavailable (In Repairs)', 'Unavailable (Retired)', 'Unavailable (Missing)')
+           AND condition NOT IN ('Retired', 'Missing')`,
+        [sessionId, sessionId, nowStr]
+      )
+    );
+  }
+  const results = await batch<{ id: number }>(statements);
+  if (results[1].rows.length !== 1) {
+    return { success: false, error: "Audit session is no longer in progress." };
   }
 
   const updatedSession = (await sql<AuditSession>`SELECT * FROM audit_sessions WHERE id = ${sessionId}`).rows[0];
@@ -4354,3 +5214,74 @@ export async function getStorageMapData(): Promise<StorageCabinet[]> {
 
 
 
+
+// ---------------------------------------------------------------------------
+// AI assistant usage cap
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_AI_CHAT_DAILY_LIMIT = 50;
+export const DEFAULT_AI_CHAT_DAILY_LIMIT_VIEWER = 10;
+
+/**
+ * Questions one account may ask the AI assistant per UTC day.
+ * AI_CHAT_DAILY_LIMIT applies to members and admins (default 50); AI_CHAT_DAILY_LIMIT_VIEWER
+ * to viewers, i.e. anyone who signed in but has not been verified (default 10).
+ * 0 turns the assistant off for that group; "unlimited" (or any negative number) removes the cap.
+ */
+export function getAiChatDailyLimit(role: Role | null | undefined): number {
+  const isViewer = !role || role === "viewer";
+  const raw = (isViewer ? process.env.AI_CHAT_DAILY_LIMIT_VIEWER : process.env.AI_CHAT_DAILY_LIMIT)?.trim();
+  const fallback = isViewer ? DEFAULT_AI_CHAT_DAILY_LIMIT_VIEWER : DEFAULT_AI_CHAT_DAILY_LIMIT;
+  if (!raw) return fallback;
+  if (/^unlimited$/i.test(raw)) return Infinity;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return n < 0 ? Infinity : Math.floor(n);
+}
+
+export interface AiChatQuotaResult {
+  allowed: boolean;
+  limit: number;
+  /** Questions used today, including this one when it was allowed. */
+  used: number;
+}
+
+/**
+ * Counts one assistant question against the account's daily allowance. The check and the
+ * increment are a single statement, so parallel requests cannot slip past the limit.
+ * If the usage table is missing (migration 0011 not applied) the question is allowed and the
+ * problem is logged, rather than breaking the assistant.
+ */
+export async function consumeAiChatQuota(userId: number, role: Role | null | undefined): Promise<AiChatQuotaResult> {
+  const limit = getAiChatDailyLimit(role);
+  if (limit === Infinity) return { allowed: true, limit, used: 0 };
+  if (limit <= 0) return { allowed: false, limit: 0, used: 0 };
+  if (!Number.isInteger(userId) || userId <= 0) return { allowed: false, limit, used: 0 };
+  await ensureSchema();
+  try {
+    const { rows } = await sql<{ count: number }>`
+      INSERT INTO ai_chat_usage (user_id, day, count) VALUES (${userId}, date('now'), 1)
+      ON CONFLICT(user_id, day) DO UPDATE SET count = count + 1, updated_at = datetime('now')
+      WHERE ai_chat_usage.count < ${limit}
+      RETURNING count
+    `;
+    if (rows[0]) return { allowed: true, limit, used: Number(rows[0].count) };
+    return { allowed: false, limit, used: limit };
+  } catch (err) {
+    if (err instanceof Error && /no such table/i.test(err.message)) {
+      console.error("[DB] ai_chat_usage is missing; apply migration 0011_ai_chat_usage.sql. The AI assistant is running without a daily cap.");
+      return { allowed: true, limit, used: 0 };
+    }
+    throw err;
+  }
+}
+
+/** Gives back a question that was counted but could not be answered (provider error). */
+export async function refundAiChatQuota(userId: number): Promise<void> {
+  if (!Number.isInteger(userId) || userId <= 0) return;
+  try {
+    await sql`UPDATE ai_chat_usage SET count = count - 1 WHERE user_id = ${userId} AND day = date('now') AND count > 0`;
+  } catch {
+    // Best effort.
+  }
+}

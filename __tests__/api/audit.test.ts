@@ -201,7 +201,7 @@ describe("Storage Room Inventory Roll Call Audit", () => {
       expect(missing.error).toMatch(/not found/);
 
       const first = await startAuditSession({ started_by: admin.id, name: "First" });
-      await startAuditSession({ started_by: admin.id, name: "Second" }); // cancels "First"
+      await startAuditSession({ started_by: admin.id, name: "Second", replaceExisting: true }); // cancels "First"
       const cancelled = await recordAuditScan({ session_id: first.id, equipment_identifier: "TR-01", scanned_by: admin.id, method: "manual" });
       expect(cancelled.success).toBe(false);
       expect(cancelled.error).toMatch(/cancelled/);
@@ -217,7 +217,7 @@ describe("Storage Room Inventory Roll Call Audit", () => {
       const admin = await makeUser("Admin User", "admin");
       await makeItem("Tripod 1", "TR-01");
       const first = await startAuditSession({ started_by: admin.id, name: "First" });
-      await startAuditSession({ started_by: admin.id, name: "Second" });
+      await startAuditSession({ started_by: admin.id, name: "Second", replaceExisting: true });
 
       const res = await completeAuditSession(first.id, { markMissingAsCatalogMissing: true });
       expect(res.success).toBe(false);

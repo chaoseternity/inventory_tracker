@@ -33,6 +33,8 @@ export interface NFCCard {
   nfc_value: string;
   member_name: string;
   notes?: string | null;
+  /** Account this barcode is linked to (null/absent = not linked). Added by migration 0010. */
+  user_id?: number | null;
   created_at: string;
 }
 
@@ -297,6 +299,8 @@ export interface ReminderProcessResult {
   errors: number;
   /** Checkouts skipped because they are not linked to a user account (e.g. NFC-station checkouts). */
   noLinkedAccount?: number;
+  /** Overdue loans with no linked account that were reported to the club channel instead. */
+  clubAlerted?: number;
   reminders: Array<{
     checkoutId: number;
     equipmentId: number;

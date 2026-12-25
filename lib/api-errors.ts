@@ -65,6 +65,10 @@ const KNOWN_ERROR_NAMES: Record<string, number> = {
   InvalidTagNameError: 400,
   /** NFC offline replays with a bad/too-old timestamp. */
   InvalidOccurredAtError: 400,
+  /** Member barcode edits/links: bad name, unknown user. */
+  NfcCardError: 400,
+  /** Kiosk batch checkout refused because an item was taken meanwhile (nothing saved). */
+  KioskBatchConflictError: 409,
 };
 
 /**

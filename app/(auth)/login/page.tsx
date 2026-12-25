@@ -37,6 +37,7 @@ function GoogleIcon() {
 
 const ERROR_MESSAGES: Record<string, string> = {
   MicrosoftDomain: "Microsoft sign-in is not authorized for this account domain.",
+  EmailDomain: "Sign-in is limited to approved email domains. Use your school or club account.",
   AccessDenied: "Sign-in was denied. Please try a different account.",
 };
 

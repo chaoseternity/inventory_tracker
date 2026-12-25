@@ -1,5 +1,5 @@
 import { auth } from "@/lib/auth";
-import { getEquipmentById, updateEquipment, deleteEquipment } from "@/lib/db";
+import { getEquipmentById, updateEquipment, deleteEquipment, findLabelCodeOwner } from "@/lib/db";
 import { NextRequest, NextResponse } from "next/server";
 import { readJsonBody, toErrorResponse, validationErrorResponse } from "@/lib/api-errors";
 import { isAdminRole } from "@/lib/utils";
@@ -97,6 +97,24 @@ export async function PUT(
   }
 
   try {
+    // Only when the code is actually being changed: an item that already shares a code (old
+    // data) can still be edited, but no new clash can be created.
+    const newCode = "serial_number" in update && typeof update.serial_number === "string" ? update.serial_number : "";
+    if (newCode.trim()) {
+      const current = await getEquipmentById(eqId);
+      if (current && (current.serial_number ?? "").trim().toLowerCase() !== newCode.trim().toLowerCase()) {
+        const codeOwner = await findLabelCodeOwner(newCode, eqId);
+        if (codeOwner) {
+          return NextResponse.json(
+            {
+              error: `The label code "${newCode.trim()}" is already used by "${codeOwner.name}". Each item needs its own code, or scanning it would bring up the wrong item.`,
+              existing_id: codeOwner.id,
+            },
+            { status: 409 }
+          );
+        }
+      }
+    }
     const updated = await updateEquipment(eqId, update);
     if (!updated) return NextResponse.json({ error: "Not found" }, { status: 404 });
     return NextResponse.json(updated);

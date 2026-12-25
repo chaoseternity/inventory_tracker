@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { BATCH_CHUNK_SIZE, MAX_IMPORT_ROWS } from "@/lib/excel-constants";
 import type { ParsedEquipmentItem } from "@/lib/excel";
+import { matchImportRows } from "@/lib/import-match";
 import type { Equipment } from "@/lib/types";
 import { readErrorMessage, networkErrorMessage } from "@/lib/fetch-error";
 import {
@@ -151,27 +152,16 @@ export function UploadEquipmentModal({
     }
   }
 
-  // Calculate new vs existing items
+  // Calculate new vs existing items with the SAME rules the server applies
+  // (lib/import-match.ts), so the counts and the "missing" list below are what will happen.
+  const rowMatches = matchImportRows(parsedItems, existingEquipment);
   const matchedExistingIds = new Set<number>();
   let newCount = 0;
   let updateCount = 0;
 
-  for (const item of parsedItems) {
-    const serial = item.serial_number ? item.serial_number.trim().toLowerCase() : "";
-    const name = item.name.trim().toLowerCase();
-
-    const existing = existingEquipment.find((eq) => {
-      if (serial && eq.serial_number && eq.serial_number.trim().toLowerCase() === serial) {
-        return true;
-      }
-      if (!serial && eq.name.trim().toLowerCase() === name) {
-        return true;
-      }
-      return false;
-    });
-
-    if (existing) {
-      matchedExistingIds.add(existing.id);
+  for (const match of rowMatches) {
+    if (match.id !== null) {
+      matchedExistingIds.add(match.id);
       updateCount++;
     } else {
       newCount++;
@@ -211,10 +201,18 @@ export function UploadEquipmentModal({
     setSummary(null);
 
     // The API accepts at most BATCH_CHUNK_SIZE items per request, so send sequential chunks.
+    // Each row carries the item it was paired with above, so a later chunk pairs rows exactly
+    // as previewed even though the server sees one chunk at a time.
     const total = parsedItems.length;
+    const itemsToSend: ParsedEquipmentItem[] = parsedItems.map((item, i) => {
+      const match = rowMatches[i];
+      if (!match || item.serial_number) return item; // rows with an ID are matched by that ID
+      // null = "this row is a new item" (every item of that name is already paired with a row).
+      return { ...item, match_id: match.id };
+    });
     const chunks: ParsedEquipmentItem[][] = [];
     for (let i = 0; i < total; i += BATCH_CHUNK_SIZE) {
-      chunks.push(parsedItems.slice(i, i + BATCH_CHUNK_SIZE));
+      chunks.push(itemsToSend.slice(i, i + BATCH_CHUNK_SIZE));
     }
 
     const result: UploadSummary = {

@@ -69,6 +69,7 @@ import {
 } from "@/components/ui/dialog";
 import type { Equipment, NFCCard, NFCMemberData, NFCCheckoutItem, Role } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { findEquipmentByCode } from "@/lib/equipment-code";
 import { formatDate, formatDateTime } from "@/lib/timezone";
 
 // Web Audio API Synthesizer
@@ -378,19 +379,9 @@ export function NFCStationClient({
   unregisteredCardRef.current = unregisteredCard;
 
   // Helper to match equipment by barcode / serial_number / name / id
+  // Serial number, printed "EQ-<id>" label, name, then bare database id (lib/equipment-code.ts).
   const findEquipment = useCallback((rawCode: string): Equipment | undefined => {
-    const code = rawCode.trim().toLowerCase();
-    if (!code) return undefined;
-
-    return (
-      equipmentListRef.current.find(
-        (e) => e.serial_number && e.serial_number.toLowerCase() === code
-      ) ||
-      equipmentListRef.current.find((e) => e.name.toLowerCase() === code) ||
-      (/^\d+$/.test(code)
-        ? equipmentListRef.current.find((e) => e.id === Number(code))
-        : undefined)
-    );
+    return findEquipmentByCode(equipmentListRef.current, rawCode);
   }, []);
 
   // Fetch updated card data by NFC value

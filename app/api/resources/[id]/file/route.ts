@@ -37,6 +37,7 @@ export async function GET(
     fileName: item.file_name,
     mimeType: item.file_type,
     forceDownload: req.nextUrl.searchParams.get("download") === "1",
+    ifNoneMatch: req.headers.get("if-none-match"),
     allowInlineImages: true,
   });
 }

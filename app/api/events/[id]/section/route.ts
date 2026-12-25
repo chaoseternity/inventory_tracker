@@ -139,6 +139,13 @@ export async function POST(
       );
       if (!result.success) return resultErrorResponse(result.error, "Failed to add deployment");
 
+      if (result.alreadyDeployed) {
+        // Already on this section's crew: their answer and invitation link are unchanged, so
+        // no second invitation is sent ("Resend invitation" exists for that).
+        const current = await getEventById(eventId);
+        return NextResponse.json({ ...current, alreadyDeployed: true });
+      }
+
       // Send the invitation email; the outcome is reported to the client rather than dropped.
       const rehConfig = event.section_rehearsals[section];
       const emailResult: EmailSendResult = await sendDeploymentInvitationEmail({

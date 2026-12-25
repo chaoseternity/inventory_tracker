@@ -1,17 +1,24 @@
 import { auth } from "@/lib/auth";
 import {
   nfcCheckout,
-  getAllEquipment,
+  nfcCheckoutMany,
   getEquipmentById,
+  getEquipmentByIds,
+  findEquipmentRowByCode,
   getNfcCardByValue,
   normalizeOccurredAt,
   assertCardMember,
   findReplayedNfcCheckout,
+  findReplayedNfcActions,
+  findBlockingReservations,
+  reservationBlockMessage,
+  kioskLoanDueAt,
 } from "@/lib/db";
 import { NextRequest, NextResponse } from "next/server";
 import { validationErrorResponse } from "@/lib/api-errors";
 import { z } from "zod";
 import { nfcErrorResponse } from "../errors";
+import type { Checkout } from "@/lib/types";
 
 const NfcCheckoutSchema = z.object({
   nfc_value: z.string().trim().min(1).max(100).optional(),
@@ -28,27 +35,6 @@ const NfcCheckoutSchema = z.object({
   /** Station-generated id of the queued offline action (echoed back). */
   client_action_id: z.string().trim().max(100).optional(),
 });
-
-function findEquipmentByBarcode(equipmentList: Awaited<ReturnType<typeof getAllEquipment>>, rawCode: string) {
-  const code = rawCode.trim().toLowerCase();
-  if (!code) return undefined;
-
-  const bySerial = equipmentList.find(
-    (e) => e.serial_number && e.serial_number.toLowerCase() === code
-  );
-  if (bySerial) return bySerial;
-
-  const byName = equipmentList.find((e) => e.name.toLowerCase() === code);
-  if (byName) return byName;
-
-  if (/^\d+$/.test(code)) {
-    const numId = Number(code);
-    const byId = equipmentList.find((e) => e.id === numId);
-    if (byId) return byId;
-  }
-
-  return undefined;
-}
 
 export async function POST(req: NextRequest) {
   const session = await auth();
@@ -98,22 +84,27 @@ export async function POST(req: NextRequest) {
     const { barcode, notes, checkout_location, equipment_ids } = parsed.data;
     const expectedMemberName = parsed.data.expected_member_name;
 
-    // Handle batch checkout
+    // Batch checkout: everything is validated first, then every item is checked out in ONE
+    // transaction, so the member either leaves with all the items recorded or none (never a
+    // half-applied batch), using a fixed number of database round trips however many items.
     if (equipment_ids && equipment_ids.length > 0) {
       const uniqueEqIds = Array.from(new Set(equipment_ids));
-      const itemsToCheckout = [];
-      const alreadyApplied = [];
+      const found = new Map((await getEquipmentByIds(uniqueEqIds)).map((e) => [e.id, e]));
+      const replayed = occurredAt
+        ? await findReplayedNfcActions("checkout", uniqueEqIds, cardValue, occurredAt)
+        : new Map<number, Checkout>();
+
+      const toCheckout: number[] = [];
+      const alreadyApplied: Checkout[] = [];
       for (const eqId of uniqueEqIds) {
-        const equipment = await getEquipmentById(eqId);
+        const equipment = found.get(eqId);
         if (!equipment) {
           return NextResponse.json({ error: `Equipment ID ${eqId} not found` }, { status: 404 });
         }
-        if (occurredAt) {
-          const prior = await findReplayedNfcCheckout(eqId, cardValue, occurredAt);
-          if (prior) {
-            alreadyApplied.push(prior);
-            continue;
-          }
+        const prior = replayed.get(eqId);
+        if (prior) {
+          alreadyApplied.push(prior);
+          continue;
         }
         if (equipment.status !== "Available") {
           return NextResponse.json(
@@ -121,21 +112,32 @@ export async function POST(req: NextRequest) {
             { status: 409 }
           );
         }
-        itemsToCheckout.push(equipment);
+        toCheckout.push(eqId);
       }
 
-      const checkouts = [...alreadyApplied];
-      for (const item of itemsToCheckout) {
-        const c = await nfcCheckout({
-          equipmentId: item.id,
-          nfcValue: cardValue,
-          notes: notes || "Checked out via Equipment Checkout",
-          checkout_location,
-          occurredAt,
-          expectedMemberName,
-        });
-        checkouts.push(c);
+      // A live checkout must not take an item someone else has reserved for this period. A
+      // replayed offline checkout already happened at the station, so it is recorded as is.
+      if (!occurredAt && toCheckout.length > 0) {
+        const blocked = await findBlockingReservations(toCheckout, card.user_id ?? null, kioskLoanDueAt());
+        for (const eqId of toCheckout) {
+          const reservation = blocked.get(eqId);
+          if (reservation) {
+            return NextResponse.json(
+              { error: reservationBlockMessage(found.get(eqId)!.name, reservation) },
+              { status: 409 }
+            );
+          }
+        }
       }
+
+      const created = await nfcCheckoutMany({
+        equipmentIds: toCheckout,
+        card,
+        notes: notes || "Checked out via Equipment Checkout",
+        checkout_location,
+        occurredAt,
+      });
+      const checkouts = [...alreadyApplied, ...created];
       return NextResponse.json(
         withActionId({
           success: true,
@@ -154,8 +156,8 @@ export async function POST(req: NextRequest) {
     }
 
     if (!equipmentId && barcode) {
-      const allEq = await getAllEquipment();
-      const found = findEquipmentByBarcode(allEq, barcode);
+      // Serial, printed "EQ-<id>" label, name, then bare database id (lib/equipment-code.ts).
+      const found = await findEquipmentRowByCode(barcode);
       if (!found) {
         return NextResponse.json({ error: `Equipment not found for code: "${barcode}"` }, { status: 404 });
       }
