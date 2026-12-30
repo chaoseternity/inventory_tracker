@@ -2,7 +2,6 @@
 
 import * as React from "react"
 import { toast } from "sonner"
-import useSWR from "swr"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -15,22 +14,18 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Field, FieldDescription, FieldError, FieldLabel } from "@/components/ui/field"
+import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
-import { CodeCombobox, type CodeSuggestion } from "@/components/workspace/code-combobox"
-import { errorMessage, fetcher } from "@/lib/client/api"
-import { memberEntries } from "@/lib/client/codes/equipment"
-import { createCodeSearch } from "@/lib/client/codes/search"
+import { errorMessage } from "@/lib/client/api"
 import { pluralize } from "@/lib/client/format"
 import {
   BARCODE_MAX_LENGTH,
   decideLink,
   linkBarcodeToSelf,
   lookUpBarcode,
-  ownUnlinkedCards,
   validateBarcodeInput,
   type LinkDecision,
 } from "@/lib/client/profile/barcode-link"
-import type { NFCCard } from "@/lib/types"
 
 /** Two steps: find the barcode, then confirm linking it to your own account. */
 export function LinkBarcodeDialog({
@@ -49,23 +44,6 @@ export function LinkBarcodeDialog({
   const [looking, setLooking] = React.useState(false)
   const [linking, setLinking] = React.useState(false)
   const [decision, setDecision] = React.useState<LinkDecision | null>(null)
-
-  // Barcodes already registered under this person's name and not linked yet are offered as
-  // suggestions. A failed load only means no suggestions: typing and scanning still work.
-  const { data: cards } = useSWR<NFCCard[]>(open ? "/api/nfc/cards" : null, fetcher, { revalidateOnFocus: false })
-  const own = React.useMemo(() => ownUnlinkedCards(cards ?? [], self), [cards, self])
-  const search = React.useMemo(() => createCodeSearch(memberEntries(own)), [own])
-  const suggestions = React.useMemo<CodeSuggestion<NFCCard>[]>(() => {
-    const row = (card: NFCCard): CodeSuggestion<NFCCard> => ({
-      id: String(card.id),
-      value: card.nfc_value,
-      name: card.member_name,
-      code: card.nfc_value,
-      detail: "registered under your name, not linked yet",
-      item: card,
-    })
-    return value.trim() ? search(value).map((match) => row(match.item)) : own.map(row)
-  }, [own, search, value])
 
   const reset = () => {
     setValue("")
@@ -130,21 +108,20 @@ export function LinkBarcodeDialog({
           <Field data-invalid={inputError ? true : undefined}>
             <FieldLabel htmlFor="link-barcode-value">Barcode</FieldLabel>
             <div className="flex gap-2">
-              <CodeCombobox
+              <Input
                 id="link-barcode-value"
-                mono
+                className="font-mono"
                 autoFocus
-                openOnFocus
+                autoComplete="off"
                 maxLength={BARCODE_MAX_LENGTH}
-                placeholder={own[0] ? `Scan or type, e.g. ${own[0].nfc_value}` : "Scan or type, e.g. M-0042"}
-                invalid={!!inputError}
+                placeholder="Scan or type your barcode"
+                aria-invalid={inputError ? true : undefined}
                 value={value}
-                onValueChange={(next) => {
-                  setValue(next)
+                onChange={(event) => {
+                  setValue(event.target.value)
                   setInputError(null)
                   setDecision(null)
                 }}
-                suggestions={suggestions}
               />
               <Button type="submit" variant="outline" disabled={looking || linking}>
                 {looking ? <Spinner data-icon="inline-start" /> : null}

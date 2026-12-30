@@ -2,18 +2,10 @@
 
 import * as React from "react"
 import { zodResolver } from "@hookform/resolvers/zod"
-import { Controller, useForm, useWatch } from "react-hook-form"
+import { useForm, useWatch } from "react-hook-form"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
-import {
-  Combobox,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxInput,
-  ComboboxItem,
-  ComboboxList,
-} from "@/components/ui/combobox"
 import {
   Dialog,
   DialogContent,
@@ -24,16 +16,15 @@ import {
 } from "@/components/ui/dialog"
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
-import { CodeCombobox, nextCodeRows } from "@/components/workspace/code-combobox"
 import { errorMessage } from "@/lib/client/api"
 import { findCodeClash } from "@/lib/client/codes/keys"
-import { suggestNextCodes } from "@/lib/client/codes/series"
+import { nextBarcodeSuggestion } from "@/lib/client/kiosk/station"
 import {
   createBarcode,
   detailsPatch,
-  matchesAccount,
   NewBarcodeSchema,
   updateBarcode,
   type AccountOption,
@@ -41,7 +32,9 @@ import {
 } from "@/lib/client/people/barcodes"
 import type { NFCCard } from "@/lib/types"
 
-/** Pick an account by name or email. `null` means "no account". */
+const NO_ACCOUNT = "none"
+
+/** Choose an account from a plain list of members. `null` means "no account". */
 export function AccountPicker({
   id,
   options,
@@ -55,35 +48,29 @@ export function AccountPicker({
   onChange: (value: AccountOption | null) => void
   disabled?: boolean
 }) {
+  const label = (option: AccountOption) =>
+    `${option.name}${option.email ? ` (${option.email})` : ""}${option.otherBarcode ? ` · already has ${option.otherBarcode}` : ""}`
   return (
-    <Combobox
-      items={options}
-      value={value}
-      onValueChange={(next) => onChange((next as AccountOption | null) ?? null)}
-      itemToStringLabel={(option: AccountOption) => option.name}
-      itemToStringValue={(option: AccountOption) => String(option.id)}
-      isItemEqualToValue={(a: AccountOption, b: AccountOption) => a?.id === b?.id}
-      filter={(option: AccountOption, query: string) => matchesAccount(option, query)}
+    <Select
+      value={value ? String(value.id) : NO_ACCOUNT}
+      onValueChange={(next) => onChange(options.find((option) => String(option.id) === next) ?? null)}
+      items={[{ value: NO_ACCOUNT, label: "No account" }, ...options.map((option) => ({ value: String(option.id), label: label(option) }))]}
       disabled={disabled}
     >
-      <ComboboxInput id={id} placeholder="Search by name or email" showClear disabled={disabled} className="w-full" />
-      <ComboboxContent>
-        <ComboboxEmpty>No member matches.</ComboboxEmpty>
-        <ComboboxList>
-          {(option: AccountOption) => (
-            <ComboboxItem key={option.id} value={option}>
-              <span className="flex min-w-0 flex-col">
-                <span className="truncate">{option.name}</span>
-                <span className="truncate text-xs text-muted-foreground">
-                  {option.email}
-                  {option.otherBarcode ? ` · already has ${option.otherBarcode}` : ""}
-                </span>
-              </span>
-            </ComboboxItem>
-          )}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
+      <SelectTrigger id={id} className="w-full">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent alignItemWithTrigger={false}>
+        <SelectGroup>
+          <SelectItem value={NO_ACCOUNT}>No account</SelectItem>
+          {options.map((option) => (
+            <SelectItem key={option.id} value={String(option.id)}>
+              {label(option)}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
   )
 }
 
@@ -119,20 +106,20 @@ export function BarcodeFormDialog({
   const [serverError, setServerError] = React.useState<string | null>(null)
   const { errors, isSubmitting } = form.formState
 
-  // While typing a new barcode: offer the next free number of the series in use, and say at
-  // once when the barcode is already registered (or reads the same as one that is).
+  // A new barcode starts as the next number (as at the kiosk); typing over it or scanning the
+  // card replaces it. It says at once when the barcode is already registered.
   const typedCode = useWatch({ control: form.control, name: "nfc_value" }) ?? ""
-  const codes = React.useMemo(() => cards.map((existing) => existing.nfc_value), [cards])
+  const freeCode = React.useMemo(() => nextBarcodeSuggestion(cards), [cards])
   const clash = adding ? findCodeClash(typedCode, cards, (existing) => existing.nfc_value) : null
-  const nextCodes = React.useMemo(() => nextCodeRows(suggestNextCodes(codes, { typed: typedCode })), [codes, typedCode])
-  const freeCode = nextCodes[0]?.value
 
   // Fill the form each time the dialog opens.
   React.useEffect(() => {
     if (!open) return
-    form.reset({ nfc_value: card?.nfc_value ?? "", member_name: card?.member_name ?? "", notes: card?.notes ?? "" })
+    form.reset({ nfc_value: card?.nfc_value ?? freeCode, member_name: card?.member_name ?? "", notes: card?.notes ?? "" })
     setAccount(null)
     setServerError(null)
+    // Only when the dialog opens: the list reloading underneath must not replace what was typed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, card, form])
 
   const submit = form.handleSubmit(async (values) => {
@@ -171,30 +158,19 @@ export function BarcodeFormDialog({
             {adding ? (
               <Field data-invalid={errors.nfc_value ? true : undefined}>
                 <FieldLabel htmlFor="barcode-value">Barcode</FieldLabel>
-                <Controller
-                  control={form.control}
-                  name="nfc_value"
-                  render={({ field }) => (
-                    <CodeCombobox
-                      id="barcode-value"
-                      mono
-                      autoFocus
-                      openOnFocus
-                      placeholder={nextCodes[0] ? `Scan or type, e.g. ${nextCodes[0].value}` : "Scan or type, e.g. M-0042"}
-                      invalid={!!errors.nfc_value || clash?.kind === "taken"}
-                      inputRef={field.ref}
-                      onBlur={field.onBlur}
-                      value={field.value ?? ""}
-                      onValueChange={field.onChange}
-                      // A warning below the field says more than the list would: keep it in view.
-                      suggestions={clash ? [] : nextCodes}
-                    />
-                  )}
+                <Input
+                  id="barcode-value"
+                  className="font-mono"
+                  autoComplete="off"
+                  autoFocus
+                  placeholder="Scan the card or type its barcode"
+                  aria-invalid={!!errors.nfc_value || clash?.kind === "taken" || undefined}
+                  {...form.register("nfc_value")}
                 />
                 {clash?.kind === "taken" ? (
                   <FieldError>
                     {clash.owner.nfc_value} is already registered to {clash.owner.member_name}.
-                    {freeCode ? ` The next free one is ${freeCode}.` : ""}
+                    {freeCode && freeCode !== typedCode.trim() ? ` The next free one is ${freeCode}.` : ""}
                   </FieldError>
                 ) : clash?.kind === "lookalike" ? (
                   <FieldDescription>

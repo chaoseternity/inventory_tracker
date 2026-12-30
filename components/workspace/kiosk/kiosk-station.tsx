@@ -93,7 +93,7 @@ export function KioskStation({
     <Page width="wide">
       <PageHeader
         title="Check out & return"
-        description="Scan the member barcode, then the items."
+        description="Choose the member, then scan the items."
         actions={
           <>
             {app.standalone ? (
@@ -111,7 +111,7 @@ export function KioskStation({
                 <DropdownMenuGroup>
                   <DropdownMenuItem onClick={() => setListOpen(true)}>
                     <IdCardIcon />
-                    Member barcodes ({station.cards.length})
+                    Members ({station.cards.length})
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={app.toggleFullscreen}>
                     {app.fullscreen ? <MinimizeIcon /> : <MaximizeIcon />}
@@ -139,12 +139,7 @@ export function KioskStation({
       ) : null}
 
       {state.step === "identify" ? (
-        <IdentifyStep
-          station={station}
-          focus={focus}
-          onCamera={() => setCameraFor("member")}
-          onChooseFromList={() => setListOpen(true)}
-        />
+        <IdentifyStep station={station} onCamera={() => setCameraFor("member")} />
       ) : null}
       {state.step === "member" ? <MemberStep station={station} /> : null}
       {state.step === "scan" ? <ScanStep station={station} focus={focus} onCamera={() => setCameraFor("item")} /> : null}

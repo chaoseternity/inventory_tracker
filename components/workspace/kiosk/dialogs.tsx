@@ -148,24 +148,14 @@ function RegisterForm({
   return (
     <form onSubmit={submit} noValidate className="grid gap-4">
       <DialogHeader>
-        <DialogTitle>Register a member barcode</DialogTitle>
+        <DialogTitle>Register a new member</DialogTitle>
         <DialogDescription>
-          This barcode is not registered yet. Say whose it is, and it can be used straight away.
+          Enter the member&apos;s name and they can check equipment out straight away. The barcode is filled in for
+          you; change it only if their card shows a different one.
         </DialogDescription>
       </DialogHeader>
 
       <FieldGroup>
-        <Field data-invalid={!!errors.nfc_value}>
-          <FieldLabel htmlFor="register-barcode">Barcode</FieldLabel>
-          <Input
-            id="register-barcode"
-            className="font-mono"
-            autoComplete="off"
-            aria-invalid={!!errors.nfc_value}
-            {...register("nfc_value")}
-          />
-          <FieldError errors={[errors.nfc_value]} />
-        </Field>
         <Field data-invalid={!!errors.member_name}>
           <FieldLabel htmlFor="register-name">Member name</FieldLabel>
           <Input
@@ -177,6 +167,17 @@ function RegisterForm({
             {...register("member_name")}
           />
           <FieldError errors={[errors.member_name]} />
+        </Field>
+        <Field data-invalid={!!errors.nfc_value}>
+          <FieldLabel htmlFor="register-barcode">Barcode</FieldLabel>
+          <Input
+            id="register-barcode"
+            className="font-mono"
+            autoComplete="off"
+            aria-invalid={!!errors.nfc_value}
+            {...register("nfc_value")}
+          />
+          <FieldError errors={[errors.nfc_value]} />
         </Field>
         <Field data-invalid={!!errors.notes}>
           <FieldLabel htmlFor="register-notes">Notes (optional)</FieldLabel>
@@ -274,13 +275,13 @@ export function BarcodeListDialog({
     <CommandDialog
       open={open}
       onOpenChange={onOpenChange}
-      title="Member barcodes"
-      description="Choose a member instead of scanning their barcode"
+      title="Members"
+      description="Choose who is checking out or returning"
     >
       <Command>
-        <CommandInput placeholder={`Search ${pluralize(cards.length, "member barcode")}…`} />
+        <CommandInput placeholder={`Search ${pluralize(cards.length, "member")}…`} />
         <CommandList>
-          <CommandEmpty>{cards.length === 0 ? "No member barcodes registered yet." : "No member matches that."}</CommandEmpty>
+          <CommandEmpty>{cards.length === 0 ? "No members registered yet." : "No member matches that."}</CommandEmpty>
           {cards.length > 0 ? (
             <CommandGroup heading="Members">
               {cards.map((card) => (
@@ -297,9 +298,9 @@ export function BarcodeListDialog({
             </CommandGroup>
           ) : null}
           <CommandGroup heading="Someone new">
-            <CommandItem value="register new member barcode" onSelect={onRegister}>
+            <CommandItem value="register new member" onSelect={onRegister}>
               <UserPlusIcon />
-              Register a new barcode
+              Register a new member
             </CommandItem>
           </CommandGroup>
         </CommandList>

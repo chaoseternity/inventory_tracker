@@ -7,9 +7,7 @@ import { CalendarDaysIcon, ChevronRightIcon, CircleCheckIcon, InfoIcon, PackageI
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import { Card, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
-import { NumberTicker } from "@/components/ui/number-ticker"
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item"
 import { Page, PageHeader, PageSection } from "@/components/workspace/page"
 import { LoanList } from "@/components/workspace/profile/loan-list"
@@ -19,10 +17,8 @@ import { AUDIT_SESSION_KEY, fetchActiveAudit } from "@/lib/client/audit/api"
 import type { ActiveAudit } from "@/lib/client/audit/tally"
 import { pluralize } from "@/lib/client/format"
 import {
-  ATTENTION_LINKS,
   firstNameOf,
   needsAttention,
-  overdueLoans,
   pendingRsvpCount,
   shortcutsFor,
   sortLoansByUrgency,
@@ -88,61 +84,9 @@ export function HomeClient({
 
   const name = firstNameOf(viewer.name)
 
-  // The headline numbers (shadcn dashboard-01 "section cards"). Admins also see the club's.
-  const clubOverdue = admin ? overdueLoans(equipment ?? [], now).length : 0
-  const clubOut = admin ? (equipment ?? []).filter((item) => item.active_checkout_id !== null).length : 0
-  const stats: { label: string; value: number; note: string; href: string }[] = [
-    {
-      label: "On loan to you",
-      value: summary.total,
-      note: summary.overdue > 0 ? `${summary.overdue} overdue` : summary.soon > 0 ? `${summary.soon} due within a day` : "Nothing due soon",
-      href: "/profile",
-    },
-    {
-      label: "Your upcoming events",
-      value: coming.length,
-      note: pendingRsvps > 0 ? `${pluralize(pendingRsvps, "RSVP")} pending` : coming[0] ? `Next: ${coming[0].event_name}` : "None planned",
-      href: "/profile",
-    },
-    ...(admin
-      ? [
-          {
-            label: "Checked out across the club",
-            value: clubOut,
-            note: `of ${pluralize((equipment ?? []).length, "item")}`,
-            href: "/inventory?status=checked-out",
-          },
-          {
-            label: "Overdue across the club",
-            value: clubOverdue,
-            note: clubOverdue > 0 ? "Send reminders from Inventory" : "Everything is on time",
-            href: ATTENTION_LINKS.overdue,
-          },
-        ]
-      : []),
-  ]
-
   return (
     <Page width="wide">
       <PageHeader title={name ? `${greeting}, ${name}` : greeting} description={summary.text} />
-
-      <div className="grid grid-cols-1 gap-4 *:data-[slot=card]:bg-linear-to-t *:data-[slot=card]:from-primary/5 *:data-[slot=card]:to-card *:data-[slot=card]:shadow-xs @xl/main:grid-cols-2 @5xl/main:grid-cols-4 dark:*:data-[slot=card]:bg-card">
-        {stats.map((stat) => (
-          <Card key={stat.label} className="@container/card">
-            <CardHeader>
-              <CardDescription>{stat.label}</CardDescription>
-              <CardTitle className="text-2xl font-semibold tabular-nums @[250px]/card:text-3xl">
-                {stat.value === 0 ? "0" : <NumberTicker value={stat.value} />}
-              </CardTitle>
-            </CardHeader>
-            <CardFooter className="flex-col items-start gap-1.5 text-sm">
-              <Link href={stat.href} className="line-clamp-1 text-muted-foreground underline-offset-4 hover:underline">
-                {stat.note}
-              </Link>
-            </CardFooter>
-          </Card>
-        ))}
-      </div>
 
       {viewer.role === "viewer" ? (
         <Alert>

@@ -249,6 +249,30 @@ export function useCameraScanner({
     [elementId, release]
   );
 
+  // In a background tab (or with the screen locked) the camera is let go, and it is not asked
+  // for again until the tab is back in front. It reopens only if it was open before.
+  const openRef = useRef({ isOpen, facing });
+  useEffect(() => {
+    openRef.current = { isOpen, facing };
+  });
+  useEffect(() => {
+    let reopen: CameraFacing | null = null;
+    function onVisibilityChange() {
+      if (document.hidden) {
+        if (openRef.current.isOpen) {
+          reopen = openRef.current.facing;
+          void stop();
+        }
+      } else if (reopen) {
+        const wanted = reopen;
+        reopen = null;
+        void start(wanted);
+      }
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, [start, stop]);
+
   const flip = useCallback(() => {
     void start(facing === "environment" ? "user" : "environment");
   }, [facing, start]);

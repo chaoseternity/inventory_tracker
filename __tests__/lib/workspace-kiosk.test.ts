@@ -485,7 +485,7 @@ describe("wording", () => {
   it("labels queue entries", () => {
     expect(queueTypeLabel("checkout")).toBe("Check out");
     expect(queueTypeLabel("return")).toBe("Return");
-    expect(queueTypeLabel("register_card")).toBe("Register barcode");
+    expect(queueTypeLabel("register_card")).toBe("Register member");
   });
 
   it("passes the server's words on, and says nothing was saved for a server fault", () => {

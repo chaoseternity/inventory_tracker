@@ -8,14 +8,7 @@ import { toast } from "sonner"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
-import {
-  Combobox,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxInput,
-  ComboboxItem,
-  ComboboxList,
-} from "@/components/ui/combobox"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import {
   Dialog,
   DialogContent,
@@ -28,7 +21,6 @@ import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel } from "@/c
 import { Input } from "@/components/ui/input"
 import { Spinner } from "@/components/ui/spinner"
 import { Textarea } from "@/components/ui/textarea"
-import { EquipmentStatusBadge } from "@/components/workspace/status"
 import { errorMessage } from "@/lib/client/api"
 import { createReservation } from "@/lib/client/reservations/api"
 import {
@@ -44,14 +36,9 @@ import { formatDateTime } from "@/lib/timezone"
 import type { Equipment, Reservation } from "@/lib/types"
 import { useNow } from "@/lib/use-now"
 
-function matchesEquipment(item: Equipment, query: string): boolean {
-  const needle = query.trim().toLowerCase()
-  if (!needle) return true
-  return (
-    item.name.toLowerCase().includes(needle) ||
-    equipmentLabelCode(item).toLowerCase().includes(needle) ||
-    item.tags.some((tag) => tag.toLowerCase().includes(needle))
-  )
+/** One line per item, as in the classic screen's list: name, label code and current status. */
+function gearLabel(item: Equipment): string {
+  return `${item.name} (${equipmentLabelCode(item)}) — ${item.status}`
 }
 
 function period(reservation: Pick<Reservation, "start_time" | "end_time">): string {
@@ -253,42 +240,27 @@ export function ReservationFormDialog({
                 control={form.control}
                 name="equipmentId"
                 render={({ field }) => (
-                  <Combobox
-                    items={equipment}
-                    value={selected}
-                    onValueChange={(item: Equipment | null) => {
-                      field.onChange(item?.id ?? null)
+                  <Select
+                    value={selected ? String(selected.id) : null}
+                    onValueChange={(next) => {
+                      field.onChange(next ? Number(next) : null)
                       setFailure(null)
                     }}
-                    itemToStringLabel={(item: Equipment) => item.name}
-                    itemToStringValue={(item: Equipment) => String(item.id)}
-                    isItemEqualToValue={(a: Equipment, b: Equipment) => a.id === b.id}
-                    filter={(item: Equipment, query: string) => matchesEquipment(item, query)}
+                    items={equipment.map((item) => ({ value: String(item.id), label: gearLabel(item) }))}
                   >
-                    <ComboboxInput
-                      id="reservation-item"
-                      placeholder="Search by name, serial number or tag"
-                      aria-invalid={!!errors.equipmentId}
-                      onBlur={field.onBlur}
-                      showClear
-                    />
-                    <ComboboxContent>
-                      <ComboboxEmpty>No item matches.</ComboboxEmpty>
-                      <ComboboxList>
-                        {(item: Equipment) => (
-                          <ComboboxItem key={item.id} value={item}>
-                            <div className="flex min-w-0 flex-1 flex-col">
-                              <span className="truncate">{item.name}</span>
-                              <span className="truncate text-xs text-muted-foreground">
-                                {equipmentLabelCode(item)}
-                              </span>
-                            </div>
-                            <EquipmentStatusBadge status={item.status} />
-                          </ComboboxItem>
-                        )}
-                      </ComboboxList>
-                    </ComboboxContent>
-                  </Combobox>
+                    <SelectTrigger id="reservation-item" className="w-full" aria-invalid={!!errors.equipmentId} onBlur={field.onBlur}>
+                      <SelectValue placeholder="Choose equipment" />
+                    </SelectTrigger>
+                    <SelectContent alignItemWithTrigger={false}>
+                      <SelectGroup>
+                        {equipment.map((item) => (
+                          <SelectItem key={item.id} value={String(item.id)}>
+                            {gearLabel(item)}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
                 )}
               />
               <FieldError errors={[errors.equipmentId]} />

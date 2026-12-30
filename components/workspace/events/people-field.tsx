@@ -1,22 +1,18 @@
 "use client"
 
 import * as React from "react"
+import { SearchIcon } from "lucide-react"
 
-import {
-  Combobox,
-  ComboboxChip,
-  ComboboxChips,
-  ComboboxChipsInput,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxItem,
-  ComboboxList,
-  ComboboxValue,
-  useComboboxAnchor,
-} from "@/components/ui/combobox"
+import { Checkbox } from "@/components/ui/checkbox"
+import { Field, FieldLabel } from "@/components/ui/field"
+import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group"
+import { ScrollArea } from "@/components/ui/scroll-area"
 import { matchesUserSearch, type DirectoryUser } from "@/lib/user-directory"
 
-/** Pick several members by typing part of a name (admins can also search by email). */
+/**
+ * Choose several members: a search box over a list of tick boxes, as in the classic event
+ * form. People already chosen stay ticked while the list is filtered.
+ */
 export function PeopleField({
   id,
   people,
@@ -34,58 +30,51 @@ export function PeopleField({
   disabled?: boolean
   invalid?: boolean
 }) {
-  const anchor = useComboboxAnchor()
-  const selected = React.useMemo(() => {
-    const byId = new Map(people.map((person) => [person.id, person]))
-    return value.map((personId) => byId.get(personId)).filter((person): person is DirectoryUser => !!person)
-  }, [people, value])
+  const [query, setQuery] = React.useState("")
+  const shown = people.filter((person) => matchesUserSearch(person, query))
+  const toggle = (personId: number) =>
+    onChange(value.includes(personId) ? value.filter((existing) => existing !== personId) : [...value, personId])
 
   return (
-    <Combobox<DirectoryUser, true>
-      multiple
-      items={people}
-      value={selected}
-      onValueChange={(next, details) => {
-        // The combobox empties the whole selection when Escape is pressed with its list closed.
-        // Here Escape only leaves the dialog, like in every other field; it never drops people.
-        if (details.reason === "escape-key") {
-          details.allowPropagation()
-          return
-        }
-        onChange(next.map((person) => person.id))
-      }}
-      itemToStringLabel={(person) => person.name}
-      isItemEqualToValue={(a, b) => a.id === b.id}
-      filter={(person, query) => matchesUserSearch(person, query)}
-      disabled={disabled}
-    >
-      <ComboboxChips ref={anchor}>
-        <ComboboxValue>
-          {(chosen: DirectoryUser[]) => (
-            <>
-              {chosen.map((person) => (
-                <ComboboxChip key={person.id}>{person.name}</ComboboxChip>
-              ))}
-              <ComboboxChipsInput
-                id={id}
-                placeholder={chosen.length > 0 ? "" : placeholder}
-                aria-invalid={invalid || undefined}
-              />
-            </>
-          )}
-        </ComboboxValue>
-      </ComboboxChips>
-      <ComboboxContent anchor={anchor}>
-        <ComboboxEmpty>No one matches that.</ComboboxEmpty>
-        <ComboboxList>
-          {(person: DirectoryUser) => (
-            <ComboboxItem key={person.id} value={person}>
-              <span className="truncate">{person.name}</span>
-              {person.email ? <span className="truncate text-muted-foreground">{person.email}</span> : null}
-            </ComboboxItem>
-          )}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
+    <div className="flex flex-col gap-2">
+      <InputGroup>
+        <InputGroupAddon>
+          <SearchIcon />
+        </InputGroupAddon>
+        <InputGroupInput
+          id={id}
+          type="search"
+          placeholder={placeholder}
+          aria-invalid={invalid || undefined}
+          disabled={disabled}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      </InputGroup>
+      <ScrollArea className="h-32 rounded-md border">
+        {shown.length === 0 ? (
+          <p className="p-3 text-sm text-muted-foreground">No one matches that.</p>
+        ) : (
+          <div className="flex flex-col gap-2.5 p-3">
+            {shown.map((person) => {
+              const boxId = `${id}-${person.id}`
+              return (
+                <Field key={person.id} orientation="horizontal">
+                  <Checkbox
+                    id={boxId}
+                    checked={value.includes(person.id)}
+                    disabled={disabled}
+                    onCheckedChange={() => toggle(person.id)}
+                  />
+                  <FieldLabel htmlFor={boxId} className="font-normal">
+                    {person.name}
+                  </FieldLabel>
+                </Field>
+              )
+            })}
+          </div>
+        )}
+      </ScrollArea>
+    </div>
   )
 }

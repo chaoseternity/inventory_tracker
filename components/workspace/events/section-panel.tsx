@@ -46,7 +46,6 @@ import {
   addSectionEquipment,
   crewAddedNotice,
   invitationResentNotice,
-  isOnCrew,
   removeCrewMember,
   removeSectionEquipment,
   resendInvitation,
@@ -96,28 +95,41 @@ export function SectionPanel({
   const goingToRehearsal = event.section_rehearsals[section]?.participating ?? false
   const answers = crewCounts(crew)
 
-  const [addingMemberId, setAddingMemberId] = React.useState<number | null>(null)
-  const [addingEquipmentId, setAddingEquipmentId] = React.useState<number | null>(null)
   const [busyRow, setBusyRow] = React.useState<string | null>(null)
   const [rehearsalOpen, setRehearsalOpen] = React.useState(false)
   // The member stays set while the confirmation closes, so its wording does not change.
   const [removing, setRemoving] = React.useState<SectionDeploymentItem | null>(null)
   const [removeOpen, setRemoveOpen] = React.useState(false)
 
-  const addMember = async (member: DirectoryUser) => {
-    const wasOnCrew = isOnCrew(crew, member.id)
-    setAddingMemberId(member.id)
-    try {
-      // Someone already on the crew keeps their rehearsal flag (the API would otherwise reset it).
-      const current = crew.find((existing) => existing.id === member.id)
-      const result = await addCrewMember(event.id, section, member.id, current?.attending_rehearsal)
+  // "Deploy members", as on the classic screen: the ticked list is saved in one go.
+  const saveCrew = async (toAdd: DirectoryUser[], toRemove: number[]) => {
+    for (const member of toAdd) {
+      const result = await addCrewMember(event.id, section, member.id)
       onEvent(result.event)
-      notify(crewAddedNotice(member.name, section, wasOnCrew, result))
-    } catch (error) {
-      toast.error(errorMessage(error))
-    } finally {
-      setAddingMemberId(null)
+      notify(crewAddedNotice(member.name, section, false, result))
     }
+    for (const memberId of toRemove) {
+      const result = await removeCrewMember(event.id, section, memberId)
+      onEvent(result.event)
+    }
+    if (toRemove.length > 0) toast.success(`${pluralize(toRemove.length, "member")} removed from the ${label} crew`)
+  }
+
+  // "Manage equipment": the same, for what the section is taking.
+  const saveEquipment = async (toAdd: Equipment[], toRemove: number[]) => {
+    for (const item of toAdd) {
+      const result = await addSectionEquipment(event.id, section, item.id, false)
+      onEvent(result.event)
+    }
+    for (const itemId of toRemove) {
+      const result = await removeSectionEquipment(event.id, section, itemId)
+      onEvent(result.event)
+    }
+    const parts = [
+      toAdd.length > 0 ? `${pluralize(toAdd.length, "item")} added` : null,
+      toRemove.length > 0 ? `${pluralize(toRemove.length, "item")} removed` : null,
+    ].filter(Boolean)
+    if (parts.length > 0) toast.success(`${label} equipment: ${parts.join(", ")}`)
   }
 
   const resend = async (member: SectionDeploymentItem) => {
@@ -134,15 +146,12 @@ export function SectionPanel({
   }
 
   const addEquipment = async (item: Pick<Equipment, "id" | "name">, usedForRehearsal = false) => {
-    setAddingEquipmentId(item.id)
     try {
       const result = await addSectionEquipment(event.id, section, item.id, usedForRehearsal)
       onEvent(result.event)
       toast.success(`${item.name} added to the ${label} section`)
     } catch (error) {
       toast.error(errorMessage(error))
-    } finally {
-      setAddingEquipmentId(null)
     }
   }
 
@@ -327,7 +336,7 @@ export function SectionPanel({
         }
         actions={
           canManage && crew.length > 0 ? (
-            <CrewPicker crew={crew} busyId={addingMemberId} onPick={(member) => void addMember(member)} />
+            <CrewPicker crew={crew} sectionLabel={label} onSave={saveCrew} />
           ) : null
         }
       >
@@ -340,18 +349,13 @@ export function SectionPanel({
               <EmptyTitle>No one on the {label} crew yet</EmptyTitle>
               <EmptyDescription>
                 {canManage
-                  ? "Add members and each of them is emailed an invitation to confirm they are free."
+                  ? "Deploy members and each of them is emailed an invitation to confirm they are free."
                   : "The section's ICs have not added anyone yet."}
               </EmptyDescription>
             </EmptyHeader>
             {canManage ? (
               <EmptyContent>
-                <CrewPicker
-                  crew={crew}
-                  busyId={addingMemberId}
-                  onPick={(member) => void addMember(member)}
-                  size="default"
-                />
+                <CrewPicker crew={crew} sectionLabel={label} onSave={saveCrew} size="default" />
               </EmptyContent>
             ) : null}
           </Empty>
@@ -370,11 +374,7 @@ export function SectionPanel({
         description={equipment.length > 0 ? `${pluralize(equipment.length, "item")} going with this section` : undefined}
         actions={
           canManage && equipment.length > 0 ? (
-            <EquipmentPicker
-              attached={equipment}
-              busyId={addingEquipmentId}
-              onPick={(item) => void addEquipment(item)}
-            />
+            <EquipmentPicker attached={equipment} sectionLabel={label} onSave={saveEquipment} />
           ) : null
         }
       >
@@ -393,12 +393,7 @@ export function SectionPanel({
             </EmptyHeader>
             {canManage ? (
               <EmptyContent>
-                <EquipmentPicker
-                  attached={equipment}
-                  busyId={addingEquipmentId}
-                  onPick={(item) => void addEquipment(item)}
-                  size="default"
-                />
+                <EquipmentPicker attached={equipment} sectionLabel={label} onSave={saveEquipment} size="default" />
               </EmptyContent>
             ) : null}
           </Empty>

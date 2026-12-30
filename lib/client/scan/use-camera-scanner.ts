@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   cameraProblem,
@@ -59,9 +59,24 @@ export interface CameraScanner {
   focusAt: (clientX?: number, clientY?: number) => void;
 }
 
+function subscribeToVisibility(onChange: () => void): () => void {
+  document.addEventListener("visibilitychange", onChange);
+  return () => document.removeEventListener("visibilitychange", onChange);
+}
+
+/** False while the browser tab is in the background or the screen is locked. */
+function usePageVisible(): boolean {
+  return useSyncExternalStore(
+    subscribeToVisibility,
+    () => !document.hidden,
+    () => true
+  );
+}
+
 /**
  * Runs html5-qrcode in the element with id `elementId` for as long as the component is
- * mounted and `enabled` is true. Reads QR codes and the common 1D barcodes, prefers the back
+ * mounted, `enabled` is true and the browser tab is the one in front. In a background tab
+ * the camera is neither asked for nor kept on; it comes back when the tab does. Reads QR codes and the common 1D barcodes, prefers the back
  * camera and falls back to the front one (laptops), releases the camera on unmount, and
  * exposes torch / zoom / tap-to-focus where the device has them.
  */
@@ -118,8 +133,10 @@ export function useCameraScanner(
     [clearFocusTimers]
   );
 
+  const pageVisible = usePageVisible();
+
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || !pageVisible) return;
     const generation = ++generationRef.current;
     const isStale = () => generation !== generationRef.current;
     let scanner: Scanner | null = null;
@@ -236,7 +253,7 @@ export function useCameraScanner(
       scannerRef.current = null;
       void stopScanner(current);
     };
-  }, [elementId, enabled, attempt, stopScanner]);
+  }, [elementId, enabled, pageVisible, attempt, stopScanner]);
 
   const restart = useCallback(() => setAttempt((n) => n + 1), []);
 

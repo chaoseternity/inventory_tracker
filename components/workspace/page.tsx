@@ -61,7 +61,7 @@ export function PageHeader({
       ) : null}
       <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
         <div className="flex min-w-0 flex-col gap-1">
-          <h2 className="truncate font-heading text-2xl font-semibold tracking-tight md:text-3xl">{title}</h2>
+          <h2 className="truncate text-xl font-semibold tracking-tight md:text-2xl">{title}</h2>
           {description ? (
             <p className="text-sm text-balance text-muted-foreground">{description}</p>
           ) : null}

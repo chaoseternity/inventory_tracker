@@ -10,14 +10,6 @@ import useSWR from "swr"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import {
-  Combobox,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxInput,
-  ComboboxItem,
-  ComboboxList,
-} from "@/components/ui/combobox"
-import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -27,8 +19,9 @@ import {
 } from "@/components/ui/dialog"
 import { Field, FieldDescription, FieldError, FieldGroup, FieldLabel, FieldTitle } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
-import { ItemContent, ItemDescription, ItemTitle } from "@/components/ui/item"
+import { ItemContent } from "@/components/ui/item"
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group"
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Spinner } from "@/components/ui/spinner"
 import { errorMessage, fetcher } from "@/lib/client/api"
 import {
@@ -47,46 +40,45 @@ import {
   type CheckoutFormValues,
   type CheckoutViewer,
 } from "@/lib/client/inventory/checkout"
-import { matchesUserSearch, type DirectoryUser } from "@/lib/user-directory"
+import type { DirectoryUser } from "@/lib/user-directory"
 
-/** Admins choose who the loan is for from the member directory (searchable by name or email). */
-function MemberPicker({
+/** Admins choose who the loan is for from a plain list of members, as on the classic screen. */
+function MemberSelect({
   id,
   members,
   value,
+  selfId,
   onChange,
 }: {
   id: string
   members: DirectoryUser[]
-  value: DirectoryUser | null
-  onChange: (member: DirectoryUser | null) => void
+  value: DirectoryUser
+  selfId: number
+  onChange: (member: DirectoryUser) => void
 }) {
+  const label = (member: DirectoryUser) => (member.id === selfId ? `${member.name} (me)` : member.name)
   return (
-    <Combobox
-      items={members}
-      value={value}
-      onValueChange={(next) => onChange((next as DirectoryUser | null) ?? null)}
-      itemToStringLabel={(member: DirectoryUser) => member.name}
-      itemToStringValue={(member: DirectoryUser) => String(member.id)}
-      isItemEqualToValue={(a: DirectoryUser, b: DirectoryUser) => a.id === b.id}
-      filter={(member: DirectoryUser, query: string) => matchesUserSearch(member, query)}
-      autoHighlight
+    <Select
+      value={String(value.id)}
+      onValueChange={(next) => {
+        const member = members.find((candidate) => String(candidate.id) === next)
+        if (member) onChange(member)
+      }}
+      items={members.map((member) => ({ value: String(member.id), label: label(member) }))}
     >
-      <ComboboxInput id={id} placeholder="Search members…" className="w-full" />
-      <ComboboxContent>
-        <ComboboxEmpty>No member matches.</ComboboxEmpty>
-        <ComboboxList>
-          {(member: DirectoryUser) => (
-            <ComboboxItem key={member.id} value={member}>
-              <ItemContent>
-                <ItemTitle>{member.name}</ItemTitle>
-                {member.email ? <ItemDescription>{member.email}</ItemDescription> : null}
-              </ItemContent>
-            </ComboboxItem>
-          )}
-        </ComboboxList>
-      </ComboboxContent>
-    </Combobox>
+      <SelectTrigger id={id} className="w-full">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent alignItemWithTrigger={false}>
+        <SelectGroup>
+          {members.map((member) => (
+            <SelectItem key={member.id} value={String(member.id)}>
+              {label(member)}
+            </SelectItem>
+          ))}
+        </SelectGroup>
+      </SelectContent>
+    </Select>
   )
 }
 
@@ -120,8 +112,8 @@ export function CheckoutDialog({
     [members, viewer]
   )
 
-  // undefined = not touched yet (yourself); null = the box was cleared (also yourself, until someone is picked).
-  const [member, setMember] = React.useState<DirectoryUser | null | undefined>(undefined)
+  // undefined = not touched yet (yourself).
+  const [member, setMember] = React.useState<DirectoryUser | undefined>(undefined)
   const [typedName, setTypedName] = React.useState("")
   const [borrowerError, setBorrowerError] = React.useState<string | null>(null)
   const [submitError, setSubmitError] = React.useState<string | null>(null)
@@ -148,8 +140,9 @@ export function CheckoutDialog({
 
   // Without the directory an admin can still type a name; the server resolves it.
   const typing = viewer.isAdmin && !!directory.error
-  const shown = member === undefined ? self : member
   const picked = member ?? self
+  // Yourself is always in the list, even if the directory does not list you.
+  const choices = members.some((candidate) => candidate.id === self.id) ? members : [self, ...members]
 
   const borrower = (): Borrower => {
     if (!viewer.isAdmin) return { kind: "self" }
@@ -229,7 +222,7 @@ export function CheckoutDialog({
                 </Field>
               ) : typing ? (
                 <Field data-invalid={!!borrowerError}>
-                  <FieldLabel htmlFor="checkout-for-name">For</FieldLabel>
+                  <FieldLabel htmlFor="checkout-for-name">Checked out by</FieldLabel>
                   <Input
                     id="checkout-for-name"
                     value={typedName}
@@ -244,24 +237,22 @@ export function CheckoutDialog({
                 </Field>
               ) : (
                 <Field>
-                  <FieldLabel htmlFor="checkout-for">For</FieldLabel>
+                  <FieldLabel htmlFor="checkout-for">Checked out by</FieldLabel>
                   {directory.isLoading ? (
                     <Input id="checkout-for" value="Loading members…" readOnly disabled />
                   ) : (
-                    <MemberPicker id="checkout-for" members={members} value={shown} onChange={setMember} />
+                    <MemberSelect id="checkout-for" members={choices} value={picked} selfId={viewer.id} onChange={setMember} />
                   )}
                   <FieldDescription>
                     {picked.id === viewer.id
-                      ? shown
-                        ? "Yourself. Choose a member to check out on their behalf."
-                        : "Choose a member, or leave this empty to check out for yourself."
+                      ? "Yourself. Choose a member to check out on their behalf."
                       : "The loan goes on this member's account and they get the reminders."}
                   </FieldDescription>
                 </Field>
               )
             ) : (
               <Field>
-                <FieldLabel htmlFor="checkout-self">For</FieldLabel>
+                <FieldLabel htmlFor="checkout-self">Checked out by</FieldLabel>
                 <Input id="checkout-self" value={ownName(viewer)} readOnly disabled />
               </Field>
             )}

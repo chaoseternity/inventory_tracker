@@ -9,7 +9,6 @@ import {
   ChevronDownIcon,
   CircleCheckIcon,
   CloudOffIcon,
-  ListIcon,
   PackageIcon,
   ScanLineIcon,
   Undo2Icon,
@@ -18,19 +17,32 @@ import {
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Input } from "@/components/ui/input"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
-import { InputGroupAddon } from "@/components/ui/input-group"
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemTitle } from "@/components/ui/item"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { CodeCombobox, type CodeSuggestion } from "@/components/workspace/code-combobox"
 import { ItemSearch } from "@/components/workspace/kiosk/item-search"
 import { NoticeAlert, StagedList } from "@/components/workspace/kiosk/parts"
 import { DueBadge, StatusBadge } from "@/components/workspace/status"
-import { memberEntries } from "@/lib/client/codes/equipment"
-import { createCodeSearch } from "@/lib/client/codes/search"
 import { dueState, pluralize } from "@/lib/client/format"
 import {
   batchDoneText,
@@ -39,120 +51,133 @@ import {
   suggestionMark,
   type MemberLoan,
 } from "@/lib/client/kiosk/station"
-import { useAutoFocus } from "@/lib/client/kiosk/use-auto-focus"
 import type { Station } from "@/lib/client/kiosk/use-station"
 import { equipmentLabelCode } from "@/lib/equipment-code"
 import { formatDate, formatDateTime } from "@/lib/timezone"
-import type { Equipment, NFCCard } from "@/lib/types"
+import type { Equipment } from "@/lib/types"
 import { useNow } from "@/lib/use-now"
 
 const BIG = "h-14 px-6 text-base"
 
 // ---------------------------------------------------------------------------
-// 1. Whose barcode?
+// 1. Who is it for?
 // ---------------------------------------------------------------------------
 
-export function IdentifyStep({
-  station,
-  focus,
-  onCamera,
-  onChooseFromList,
-}: {
-  station: Station
-  focus: boolean
-  onCamera: () => void
-  onChooseFromList: () => void
-}) {
-  const inputRef = React.useRef<HTMLInputElement | null>(null)
+export function IdentifyStep({ station, onCamera }: { station: Station; onCamera: () => void }) {
+  const [typing, setTyping] = React.useState(false)
   const [typed, setTyped] = React.useState("")
-  useAutoFocus(inputRef, focus)
-
-  // The same member barcodes "Choose from list" shows, offered while typing a name or a number.
-  const search = React.useMemo(() => createCodeSearch(memberEntries(station.cards)), [station.cards])
-  const query = React.useDeferredValue(typed)
-  const suggestions = React.useMemo<CodeSuggestion<NFCCard>[]>(
-    () =>
-      search(query).map((match) => ({
-        id: String(match.item.id),
-        value: match.code,
-        name: match.name,
-        code: match.code,
-        detail: match.item.notes ?? undefined,
-        nameRanges: match.nameRanges,
-        codeRanges: match.codeRanges,
-        item: match.item,
-      })),
-    [query, search]
-  )
 
   return (
-    <Empty className="border">
-      <EmptyHeader>
-        <EmptyMedia variant="icon">
-          <BarcodeIcon />
-        </EmptyMedia>
-        <EmptyTitle className="text-xl">Scan the member barcode</EmptyTitle>
-        <EmptyDescription>
-          Scan the barcode on the member&apos;s card with the scanner or the camera, or type the number or the member&apos;s name.
-        </EmptyDescription>
-      </EmptyHeader>
-      <EmptyContent className="max-w-md">
-        <form
-          className="flex w-full gap-2"
-          onSubmit={(event) => {
-            event.preventDefault()
-            const value = typed.trim()
-            if (!value) return
-            setTyped("")
-            void station.scanMember(value)
-          }}
-        >
-          <CodeCombobox
-            size="lg"
-            mono
-            inputRef={inputRef}
-            aria-label="Member barcode or name"
-            placeholder="Member barcode or name"
-            autoCapitalize="characters"
-            value={typed}
-            onValueChange={setTyped}
-            suggestions={suggestions}
-            enterHint="looks up"
-            emptyText={(text) => `No member barcode matches “${text}”. Press Enter to look it up anyway.`}
-            onPick={(suggestion) => {
+    <>
+      <Card>
+        <CardHeader>
+          <CardTitle>Choose the member ({station.cards.length})</CardTitle>
+          <CardDescription>Who is checking out or returning?</CardDescription>
+          <CardAction className="flex flex-wrap justify-end gap-2">
+            <DropdownMenu>
+              <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>
+                <BarcodeIcon data-icon="inline-start" />
+                Scan a card
+                <ChevronDownIcon data-icon="inline-end" />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="min-w-52">
+                <DropdownMenuGroup>
+                  <DropdownMenuItem
+                    onClick={() => {
+                      setTyped("")
+                      setTyping(true)
+                    }}
+                  >
+                    <BarcodeIcon />
+                    Type the barcode
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={onCamera}>
+                    <CameraIcon />
+                    Use the camera
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
+              </DropdownMenuContent>
+            </DropdownMenu>
+            <Button variant="outline" size="sm" onClick={station.startRegistration}>
+              <UserPlusIcon data-icon="inline-start" />
+              Register new member
+            </Button>
+          </CardAction>
+        </CardHeader>
+        <CardContent className="flex flex-col gap-3">
+          {station.cards.length === 0 ? (
+            <p className="py-6 text-center text-sm text-muted-foreground">
+              No members registered yet. Register the first one to begin.
+            </p>
+          ) : (
+            <ItemGroup className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+              {station.cards.map((card) => (
+                <Item
+                  key={card.id}
+                  variant="outline"
+                  render={<button type="button" disabled={station.busy} onClick={() => void station.scanMember(card.nfc_value)} />}
+                  className="w-full text-left"
+                >
+                  <ItemContent>
+                    <ItemTitle>{card.member_name}</ItemTitle>
+                    {card.notes ? <ItemDescription>{card.notes}</ItemDescription> : null}
+                  </ItemContent>
+                  <ItemActions>
+                    <Badge variant="secondary" className="font-mono">
+                      {card.nfc_value}
+                    </Badge>
+                  </ItemActions>
+                </Item>
+              ))}
+            </ItemGroup>
+          )}
+          <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <ScanLineIcon className="size-3.5" />
+            A USB or Bluetooth scanner also works here: scan the member&apos;s card.
+          </p>
+        </CardContent>
+      </Card>
+
+      {/* Typing a member barcode by hand: out of the way until it is asked for. */}
+      <Dialog open={typing} onOpenChange={setTyping}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Member barcode</DialogTitle>
+            <DialogDescription>Type the number printed on the member&apos;s card.</DialogDescription>
+          </DialogHeader>
+          <form
+            id="member-barcode-form"
+            onSubmit={(event) => {
+              event.preventDefault()
+              const value = typed.trim()
+              if (!value) return
+              setTyping(false)
               setTyped("")
-              void station.scanMember(suggestion.value)
+              void station.scanMember(value)
             }}
           >
-            <InputGroupAddon>
-              <BarcodeIcon />
-            </InputGroupAddon>
-          </CodeCombobox>
-          <Button type="submit" className={BIG} disabled={station.busy}>
-            {station.busy ? <Spinner data-icon="inline-start" /> : null}
-            Continue
-          </Button>
-        </form>
-        <div className="grid w-full grid-cols-1 gap-2 sm:grid-cols-3">
-          <Button variant="outline" className="h-12" onClick={onCamera}>
-            <CameraIcon data-icon="inline-start" />
-            Use camera
-          </Button>
-          <Button variant="outline" className="h-12" onClick={onChooseFromList}>
-            <ListIcon data-icon="inline-start" />
-            Choose from list
-          </Button>
-          <Button variant="outline" className="h-12" onClick={station.startRegistration}>
-            <UserPlusIcon data-icon="inline-start" />
-            New barcode
-          </Button>
-        </div>
-        <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-          <ScanLineIcon className="size-3.5" />
-          A USB or Bluetooth scanner is ready: just scan.
-        </p>
-      </EmptyContent>
-    </Empty>
+            <Input
+              aria-label="Member barcode"
+              className="font-mono"
+              autoFocus
+              autoComplete="off"
+              autoCapitalize="characters"
+              spellCheck={false}
+              value={typed}
+              onChange={(event) => setTyped(event.target.value)}
+            />
+          </form>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setTyping(false)}>
+              Cancel
+            </Button>
+            <Button type="submit" form="member-barcode-form" disabled={station.busy || !typed.trim()}>
+              Continue
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
   )
 }
 

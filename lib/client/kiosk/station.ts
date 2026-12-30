@@ -451,7 +451,7 @@ export function batchDoneText(mode: StationMode, count: number, memberName: stri
 export function queueTypeLabel(type: QueuedActionType): string {
   if (type === "checkout") return "Check out";
   if (type === "return") return "Return";
-  return "Register barcode";
+  return "Register member";
 }
 
 /** A server refusal shown to the operator; 5xx adds that nothing was saved (it is safe to retry). */

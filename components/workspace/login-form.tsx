@@ -2,10 +2,11 @@
 
 import * as React from "react"
 import { signIn } from "next-auth/react"
-import { CircleAlertIcon } from "lucide-react"
+import { CircleAlertIcon, PackageIcon } from "lucide-react"
 
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import { Card, CardContent } from "@/components/ui/card"
 import { Field, FieldDescription, FieldGroup } from "@/components/ui/field"
 import { Spinner } from "@/components/ui/spinner"
 import { SIGN_IN_PROVIDERS, type SignInProviderId } from "@/lib/client/home/sign-in"
@@ -36,8 +37,8 @@ const ICONS: Record<SignInProviderId, () => React.ReactNode> = {
 }
 
 /**
- * The form of the shadcn `login-02` block, reduced to what this app supports: Google and
- * Microsoft sign-in. `callbackUrl` is already checked by the page (same-site paths only).
+ * The shadcn `login-03` block, reduced to what this app supports: Google and Microsoft
+ * sign-in. `callbackUrl` is already checked by the page (same-site paths only).
  */
 export function LoginForm({
   className,
@@ -63,50 +64,49 @@ export function LoginForm({
 
   return (
     <div className={cn("flex flex-col gap-6", className)} {...props}>
-      <FieldGroup>
-        <div className="flex flex-col items-center gap-1 text-center">
-          <h1 className="font-heading text-2xl font-bold">Sign in</h1>
-          <p className="text-sm text-balance text-muted-foreground">
-            Use your school or club account to open Inventory Tracker
-          </p>
-        </div>
-        {error ? (
-          <Alert variant="destructive">
-            <CircleAlertIcon />
-            <AlertTitle>Could not sign you in</AlertTitle>
-            <AlertDescription>{error}</AlertDescription>
-          </Alert>
-        ) : null}
-        {offered.length > 0 ? (
-          <Field>
-            {offered.map((provider, index) => {
-              const Icon = ICONS[provider.id]
-              return (
-                <Button
-                  key={provider.id}
-                  type="button"
-                  size="lg"
-                  variant={index === 0 ? "default" : "outline"}
-                  disabled={pending !== null}
-                  onClick={() => start(provider.id)}
-                >
-                  {pending === provider.id ? <Spinner data-icon="inline-start" /> : <Icon />}
-                  {provider.label}
-                </Button>
-              )
-            })}
-          </Field>
-        ) : null}
-        {offered.length > 0 ? (
-          <FieldDescription className="text-center">
-            New accounts start with view-only access until an admin verifies them.
-          </FieldDescription>
-        ) : (
-          <FieldDescription className="text-center">
-            Google and Microsoft sign-in are not set up on this server.
-          </FieldDescription>
-        )}
-      </FieldGroup>
+      <Card>
+        <CardContent>
+          <FieldGroup>
+            <div className="flex flex-col items-center gap-2 text-center">
+              <div className="flex size-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
+                <PackageIcon className="size-5" />
+              </div>
+              <h1 className="text-xl font-bold">Sign in to Inventory Tracker</h1>
+            </div>
+            {error ? (
+              <Alert variant="destructive">
+                <CircleAlertIcon />
+                <AlertTitle>Could not sign you in</AlertTitle>
+                <AlertDescription>{error}</AlertDescription>
+              </Alert>
+            ) : null}
+            {offered.length > 0 ? (
+              <Field>
+                {offered.map((provider, index) => {
+                  const Icon = ICONS[provider.id]
+                  return (
+                    <Button
+                      key={provider.id}
+                      type="button"
+                      size="lg"
+                      variant={index === 0 ? "default" : "outline"}
+                      disabled={pending !== null}
+                      onClick={() => start(provider.id)}
+                    >
+                      {pending === provider.id ? <Spinner data-icon="inline-start" /> : <Icon />}
+                      {provider.label}
+                    </Button>
+                  )
+                })}
+              </Field>
+            ) : (
+              <FieldDescription className="text-center">
+                Google and Microsoft sign-in are not set up on this server.
+              </FieldDescription>
+            )}
+          </FieldGroup>
+        </CardContent>
+      </Card>
     </div>
   )
 }

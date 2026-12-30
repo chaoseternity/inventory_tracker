@@ -513,7 +513,7 @@ export function useStation(options: {
         enqueueOfflineAction({
           type: "register_card",
           payload,
-          description: `Register barcode ${nfcValue} for ${memberName}`,
+          description: `Register member ${memberName} (${nfcValue})`,
           nfcValue,
           memberName,
           occurredAt,
