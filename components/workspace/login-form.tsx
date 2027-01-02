@@ -37,7 +37,7 @@ const ICONS: Record<SignInProviderId, () => React.ReactNode> = {
 }
 
 /**
- * The shadcn `login-03` block, reduced to what this app supports: Google and Microsoft
+ * The shadcn `login-04` block, reduced to what this app supports: Google and Microsoft
  * sign-in. `callbackUrl` is already checked by the page (same-site paths only).
  */
 export function LoginForm({
@@ -64,47 +64,65 @@ export function LoginForm({
 
   return (
     <div className={cn("flex flex-col gap-6", className)} {...props}>
-      <Card>
-        <CardContent>
-          <FieldGroup>
-            <div className="flex flex-col items-center gap-2 text-center">
-              <div className="flex size-10 items-center justify-center rounded-lg bg-primary text-primary-foreground">
-                <PackageIcon className="size-5" />
+      <Card className="overflow-hidden p-0">
+        <CardContent className="grid p-0 md:grid-cols-2">
+          <div className="p-6 md:p-8">
+            <FieldGroup>
+              <div className="flex flex-col items-center gap-2 text-center">
+                <div className="flex size-10 items-center justify-center rounded-lg bg-primary text-primary-foreground md:hidden">
+                  <PackageIcon className="size-5" />
+                </div>
+                <h1 className="text-2xl font-bold">Welcome back</h1>
+                <p className="text-balance text-muted-foreground">Sign in to Inventory Tracker</p>
               </div>
-              <h1 className="text-xl font-bold">Sign in to Inventory Tracker</h1>
-            </div>
-            {error ? (
-              <Alert variant="destructive">
-                <CircleAlertIcon />
-                <AlertTitle>Could not sign you in</AlertTitle>
-                <AlertDescription>{error}</AlertDescription>
-              </Alert>
-            ) : null}
-            {offered.length > 0 ? (
-              <Field>
-                {offered.map((provider, index) => {
-                  const Icon = ICONS[provider.id]
-                  return (
-                    <Button
-                      key={provider.id}
-                      type="button"
-                      size="lg"
-                      variant={index === 0 ? "default" : "outline"}
-                      disabled={pending !== null}
-                      onClick={() => start(provider.id)}
-                    >
-                      {pending === provider.id ? <Spinner data-icon="inline-start" /> : <Icon />}
-                      {provider.label}
-                    </Button>
-                  )
-                })}
-              </Field>
-            ) : (
+              {error ? (
+                <Alert variant="destructive">
+                  <CircleAlertIcon />
+                  <AlertTitle>Could not sign you in</AlertTitle>
+                  <AlertDescription>{error}</AlertDescription>
+                </Alert>
+              ) : null}
+              {offered.length > 0 ? (
+                <Field>
+                  {offered.map((provider, index) => {
+                    const Icon = ICONS[provider.id]
+                    return (
+                      <Button
+                        key={provider.id}
+                        type="button"
+                        size="lg"
+                        variant={index === 0 ? "default" : "outline"}
+                        disabled={pending !== null}
+                        onClick={() => start(provider.id)}
+                      >
+                        {pending === provider.id ? <Spinner data-icon="inline-start" /> : <Icon />}
+                        {provider.label}
+                      </Button>
+                    )
+                  })}
+                </Field>
+              ) : null}
               <FieldDescription className="text-center">
-                Google and Microsoft sign-in are not set up on this server.
+                {offered.length > 0
+                  ? "Use your school or club account. New accounts start with view-only access until an admin verifies them."
+                  : "Google and Microsoft sign-in are not set up on this server."}
               </FieldDescription>
-            )}
-          </FieldGroup>
+            </FieldGroup>
+          </div>
+          <div className="relative hidden bg-muted md:block">
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-4 p-8 text-center">
+              <div className="flex size-14 items-center justify-center rounded-xl bg-primary text-primary-foreground">
+                <PackageIcon className="size-7" />
+              </div>
+              <div className="flex flex-col gap-1">
+                <p className="text-xl font-semibold tracking-tight">Inventory Tracker</p>
+                <p className="text-sm text-muted-foreground">Equipment &amp; events</p>
+              </div>
+              <p className="max-w-xs text-sm text-balance text-muted-foreground">
+                Check equipment out and back in, see who has what, and find the procedure you need.
+              </p>
+            </div>
+          </div>
         </CardContent>
       </Card>
     </div>
